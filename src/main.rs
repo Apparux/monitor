@@ -31,6 +31,7 @@ mod db;
 mod frontend;
 mod notify;
 mod recurring;
+mod route;
 mod zone;
 
 use std::collections::HashMap;
@@ -699,6 +700,7 @@ fn router(app: Shared) -> Router {
         .route("/api/me", get(api::me))
         .route("/api/nodes", get(api::nodes))
         .route("/api/nodes/{id}/metrics", get(api::metrics))
+        .route("/api/public/nodes/{id}/route-test", post(api::public_route_test))
         .route("/api/ws", get(api::live_ws))
         .route("/api/themes/{short}/config", get(api::theme_config))
         // Sign-in.
@@ -715,6 +717,8 @@ fn router(app: Shared) -> Router {
         .route("/api/nodes/{id}/token", get(api::node_token).post(api::reset_token))
         .route("/api/nodes/{id}/traffic", put(api::patch_traffic))
         .route("/api/nodes/{id}/ping-tasks", put(api::set_node_ping_tasks))
+        .route("/api/nodes/{id}/route-test", post(api::route_test))
+        .route("/api/nodes/{id}/route", get(api::route_detail))
         .route("/api/ping-tasks", get(api::ping_tasks).post(api::save_ping_task))
         .route("/api/ping-tasks/order", put(api::reorder_ping_tasks))
         .route("/api/ping-tasks/{id}", delete(api::delete_ping_task))

@@ -23,6 +23,7 @@ use tracing::{debug, info, warn};
 
 use crate::auth::node_ip;
 use crate::db::Db;
+use crate::route::{Batch as RouteBatch, Config as RouteConfig, Run};
 use crate::{App, Shared};
 
 /// How often a quiet agent is probed, and how long the hub waits for any frame
@@ -86,6 +87,7 @@ pub struct Agent {
     /// Asks the session to resend the node's probe list; see [`push_ping_tasks`].
     /// Closed, it ends the session.
     pub tx: mpsc::Sender<()>,
+    pub route: Run,
     /// The latest report, or `None` between connecting and the first one.
     pub metrics: Option<Report>,
     pub last_seen: i64,
@@ -117,6 +119,7 @@ impl Agent {
         Self {
             session,
             tx,
+            route: Run::default(),
             metrics: None,
             last_seen: 0,
             last_minute: None,
@@ -425,6 +428,11 @@ fn spaced(last: &mut Option<Instant>, tick: Instant, spacing: Duration) -> bool 
 /// handshakes if it is ever observed; reissuing the token ends it meanwhile.
 #[derive(Debug, Default)]
 struct Session {
+    tag: u64,
+    route_config: Option<RouteConfig>,
+    route_generation: u64,
+    route_barrier: Option<Vec<u8>>,
+    last_route: Option<Instant>,
     last_hello: Option<Instant>,
     /// The latest hello that arrived within [`HELLO_SPACING`] of the last one
     /// written; see there.
@@ -616,7 +624,7 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
     };
     info!("node {node_id} connected from {ip}");
 
-    let mut session = Session::default();
+    let mut session = Session { tag, ..Session::default() };
     // Every exit, an error included, passes through `release` and `close` below.
     // One returning past them would leave the node listed online with its
     // metrics frozen until the agent reconnected, and never if it does not.
@@ -635,11 +643,31 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
         // whatever the agent has learnt by then.
         socket.send(Message::Text(capabilities_message().into())).await?;
         send_tasks(&app, node_id, &mut socket, &mut tasks_failing).await?;
+        let config = blocking(|| app.db.route_config())?;
+        socket.send(Message::Text(config.frame().into())).await?;
+        session.route_config = Some(config);
 
         loop {
             tokio::select! {
                 resend = rx.recv() => match resend {
-                    Some(()) => send_tasks(&app, node_id, &mut socket, &mut tasks_failing).await?,
+                    Some(()) => {
+                        let config = blocking(|| app.db.route_config())?;
+                        if session.route_config.as_ref() != Some(&config) {
+                            socket.send(Message::Text(config.frame().into())).await?;
+                            session.route_generation += 1;
+                            let barrier = session.route_generation.to_be_bytes().to_vec();
+                            // Results already in flight belong to the old goals. A matching pong
+                            // establishes that the peer consumed route.targets on this ordered stream.
+                            socket.send(Message::Ping(barrier.clone().into())).await?;
+                            session.route_barrier = Some(barrier);
+                            session.route_config = Some(config);
+                        }
+                        if session.route_barrier.is_none() && take_route_run(&app, node_id, tag) {
+                            session.last_route = None;
+                            socket.send(Message::Text(ROUTE_RUN.into())).await?;
+                        }
+                        send_tasks(&app, node_id, &mut socket, &mut tasks_failing).await?;
+                    }
                     None => break Ok(()),
                 },
                 // A machine that leaves the network without closing its socket would
@@ -688,6 +716,12 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break Ok(()),
+                    Some(Ok(Message::Pong(bytes))) if session.route_barrier.as_deref() == Some(bytes.as_ref()) => {
+                        session.route_barrier = None;
+                        session.last_route = None;
+                        take_route_run(&app, node_id, tag);
+                        socket.send(Message::Text(ROUTE_RUN.into())).await?;
+                    }
                     Some(Ok(_)) => {}
                     Some(Err(e)) => break Err(e.into()),
                     }
@@ -703,6 +737,13 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
     }
     tokio::task::block_in_place(|| close(&app, node_id, ended.as_ref(), &mut session));
     outcome
+}
+
+const ROUTE_RUN: &str = r#"{"method":"route.run","params":{}}"#;
+
+fn take_route_run(app: &App, node_id: i64, tag: u64) -> bool {
+    let mut agents = app.agents.write().unwrap_or_else(|e| e.into_inner());
+    agents.get_mut(&node_id).filter(|a| a.session == tag).is_some_and(|a| std::mem::take(&mut a.route.queued))
 }
 
 /// Installs a session as the node's connection and returns its tag, or None,
@@ -820,6 +861,27 @@ fn dispatch(
         }
     }
     match &*rpc.method {
+        "route.result" if session.route_barrier.is_none() => {
+            let Some(config) = &session.route_config else { return Ok(None) };
+            let batch = RouteBatch::parse(params)?;
+            if !spaced(&mut session.last_route, arrival.tick, REPORT_SPACING) {
+                return Ok(None);
+            }
+            let changed = blocking(|| -> Result<bool> {
+                let mut agents = app.agents.write().unwrap_or_else(|e| e.into_inner());
+                let Some(agent) = agents.get_mut(&node_id).filter(|a| a.session == session.tag) else {
+                    return Ok(false);
+                };
+                let stored = app.db.save_routes(node_id, config, &batch)?;
+                if stored && !agent.route.queued {
+                    agent.route.requested = None;
+                }
+                Ok(stored)
+            })?;
+            if changed {
+                crate::api::invalidate_snapshot(app);
+            }
+        }
         "hello" if !session.admit_hello(arrival.tick) => {
             debug!("node {node_id}: a hello within {HELLO_SPACING:?} of the last was held");
             session.held_hello = Some(value()?);
@@ -1298,6 +1360,56 @@ mod tests {
                 &crate::auth::random_token(),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn route_results_are_atomic_private_and_bound_to_the_session_targets() {
+        let app = app();
+        let (id, _receiver) = connect(&app);
+        let config = RouteConfig::default();
+        let mut session = Session { tag: 1, route_config: Some(config.clone()), ..Session::default() };
+        let frame = |ts, results: &serde_json::Value| {
+            json!({"method":"route.result","params":{"tested_at":ts,"results":results}}).to_string()
+        };
+        let legs: Vec<_> = config.targets.iter().map(|t| {
+            if t.family == "v6" || t.carrier == "cm" {
+                let error = if t.family == "v6" { "no_ipv6" } else { "timeout" };
+                return json!({"carrier":t.carrier,"family":t.family,"route":null,"inferred":false,"hops":[],"error":error});
+            }
+            json!({"carrier":t.carrier,"family":t.family,"route":"CN2 GIA","inferred":true,"hops":["*","59.43.1.9"],"error":null})
+        }).collect();
+        let valid = json!(legs);
+        let send_route = |session: &mut Session, arrived, ts, legs: &serde_json::Value| {
+            send(&app, id, session, arrived, &frame(ts, legs))
+        };
+        send_route(&mut session, 1, 100, &valid).unwrap();
+        let detail = app.db.route_detail(id, false).unwrap();
+        assert_eq!(detail["results"].as_array().unwrap().len(), 6);
+        assert!(detail.to_string().contains("59.43.1.9"));
+        assert_eq!(detail["region"], "福建");
+        let mut invalid = valid.clone();
+        invalid[1] = invalid[0].clone();
+        assert!(send_route(&mut session, 2, 200, &invalid).is_err());
+        invalid = valid.clone();
+        invalid[0]["route"] = json!("10.1.2.3");
+        assert!(send_route(&mut session, 3, 200, &invalid).is_err());
+        send_route(&mut session, 4, 99, &valid).unwrap();
+        assert_eq!(app.db.route_detail(id, false).unwrap(), detail);
+        let public = serde_json::to_value(&app.db.route_summaries().unwrap()[&id]).unwrap();
+        assert_eq!(public["v4"]["ct"], json!({"route":"CN2 GIA","inferred":true}));
+        assert_eq!(public["v4"]["cm"], json!({"route":null,"inferred":false}));
+        assert!(public["v6"].is_null());
+        for private in ["59.43.1.9", "hops", "error", "no_ipv6"] {
+            assert!(!public.to_string().contains(private));
+        }
+        let changed = RouteConfig { region: "上海".into(), ..config };
+        app.db.set_route_config(&changed).unwrap();
+        send_route(&mut session, 5, 200, &valid).unwrap();
+        assert!(app.db.route_summaries().unwrap().is_empty());
+        session.route_config = Some(changed);
+        session.tag = 2;
+        send_route(&mut session, 6, 201, &valid).unwrap();
+        assert!(app.db.route_summaries().unwrap().is_empty());
     }
 
     #[test]

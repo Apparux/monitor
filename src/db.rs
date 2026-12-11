@@ -14,6 +14,7 @@ use tokio::runtime::RuntimeFlavor;
 use tracing::{info, warn};
 
 use crate::recurring::Recurring;
+use crate::route::{self, Batch as RouteBatch, Config as RouteConfig, PublicLeg, Summary};
 use crate::zone::Zone;
 
 /// The SQLite error code anywhere in `e`'s chain, to tell kinds of failure
@@ -134,6 +135,8 @@ CREATE TABLE IF NOT EXISTS node (
   -- Set in the panel and shown on the status page, where a theme may divide the
   -- node list by it. Empty is ungrouped. Not `group`, a reserved word.
   group_name TEXT NOT NULL DEFAULT '',
+  tags TEXT NOT NULL DEFAULT '[]',
+  route_requested_at INTEGER NOT NULL DEFAULT 0,
   -- Set in the panel and shown on the status page, unlike `remark`. Empty is
   -- none.
   public_remark TEXT NOT NULL DEFAULT '',
@@ -186,7 +189,8 @@ CREATE TABLE IF NOT EXISTS ping_task (
   target   TEXT    NOT NULL,
   interval INTEGER NOT NULL DEFAULT 60,
   auto_join INTEGER NOT NULL DEFAULT 0,
-  sort     INTEGER NOT NULL DEFAULT 0
+  sort     INTEGER NOT NULL DEFAULT 0,
+  carrier TEXT, family TEXT
 );
 
 CREATE TABLE IF NOT EXISTS ping_node (
@@ -260,7 +264,14 @@ CREATE TABLE IF NOT EXISTS session (
 /// cannot: `open` runs `SCHEMA` before migrating, and on an older file the
 /// column is not there yet. `an_upgraded_release_matches_a_fresh_database`
 /// holds every migration to these rules, starting from v1.0.0's schema.
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
+
+const ROUTE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS node_route (
+    node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
+    carrier TEXT NOT NULL, family TEXT NOT NULL, region TEXT NOT NULL, tested_at INTEGER NOT NULL,
+    route TEXT, inferred INTEGER NOT NULL, hops TEXT NOT NULL, error TEXT,
+    PRIMARY KEY (node_id, family, carrier)
+) WITHOUT ROWID";
 
 /// Adds a column older databases lack. A duplicate column indicates the
 /// migration has already run; every other error must propagate.
@@ -446,6 +457,19 @@ fn migrate_to_15(conn: &Connection) -> Result<()> {
     add_column(conn, "node", "traffic_base INTEGER NOT NULL DEFAULT 1024")
 }
 
+fn migrate_to_16(conn: &Connection) -> Result<()> {
+    add_column(conn, "node", "tags TEXT NOT NULL DEFAULT '[]'")?;
+    add_column(conn, "node", "route_requested_at INTEGER NOT NULL DEFAULT 0")?;
+    add_column(conn, "ping_task", "carrier TEXT")?;
+    add_column(conn, "ping_task", "family TEXT")?;
+    Ok(conn.execute_batch(ROUTE_SCHEMA)?)
+}
+
+fn create_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    Ok(conn.execute_batch(ROUTE_SCHEMA)?)
+}
+
 /// Brings a database already in service up to `SCHEMA_VERSION` and stamps it.
 /// `from` is its current version, so a fresh file passes `SCHEMA_VERSION` and
 /// receives only the stamp.
@@ -504,13 +528,16 @@ fn migrate(conn: &Connection, from: i64) -> Result<()> {
     if from < 15 {
         migrate_to_15(&tx)?;
     }
+    if from < 16 {
+        migrate_to_16(&tx)?;
+    }
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()?;
     Ok(())
 }
 
 /// Every table this build keeps.
-const TABLES: [&str; 10] = [
+const TABLES: [&str; 11] = [
     "setting",
     "node",
     "traffic",
@@ -521,11 +548,11 @@ const TABLES: [&str; 10] = [
     "session",
     "metric_hour",
     "ping_hour",
+    "node_route",
 ];
 
-/// The tables `migrate_to_11` adds. A backup taken before it lacks them and is
-/// still a backup this build restores.
-const HOURLY_TABLES: [&str; 2] = ["metric_hour", "ping_hour"];
+/// Older backups gain these tables during migration, before their columns are checked.
+const MIGRATED_TABLES: [&str; 3] = ["metric_hour", "ping_hour", "node_route"];
 
 /// One node's stored configuration and last known facts.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -615,6 +642,10 @@ pub struct Node {
     /// Set in the panel; empty is ungrouped. Public, like the name.
     #[serde(default)]
     pub group: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(skip)]
+    pub route_requested_at: i64,
     /// Set in the panel, in canonical form, for what neither agent nor hub can
     /// know: the home line behind a transparent proxy, or which of several public
     /// addresses to show. Each replaces the address shown for its family; empty
@@ -667,6 +698,7 @@ pub struct NodePatch {
     pub ipv4_pin: Option<String>,
     pub ipv6_pin: Option<String>,
     pub group: Option<String>,
+    pub tags: Option<Vec<String>>,
 }
 
 fn expiry_patch<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
@@ -732,6 +764,8 @@ pub struct PingTask {
     pub id: i64,
     pub name: String,
     pub target: String,
+    pub carrier: Option<String>,
+    pub family: Option<String>,
     #[serde(default)]
     pub interval: i64,
     #[serde(default)]
@@ -1110,7 +1144,7 @@ impl Db {
         let fresh = conn
             .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table'", [], |r| r.get::<_, i64>(0))?
             == 0;
-        conn.execute_batch(SCHEMA)?;
+        create_schema(&conn)?;
         restrict(path);
 
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -1265,6 +1299,108 @@ impl Db {
         put_setting(&self.conn(), key, value)
     }
 
+    pub fn route_config(&self) -> Result<RouteConfig> {
+        read_route_config(&self.conn())
+    }
+
+    pub fn set_route_config(&self, config: &RouteConfig) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let old = read_route_config(&tx)?;
+        if old.region != config.region || old.targets.iter().any(|t| !config.targets.contains(t)) {
+            tx.execute("DELETE FROM node_route", [])?;
+        }
+        put_setting(&tx, "route_targets", &serde_json::to_string(config)?)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn public_retest(&self) -> bool {
+        self.get("route_public_retest").as_deref() == Some("true")
+    }
+
+    pub fn mark_route_request(&self, node: i64, at: i64) -> Result<()> {
+        self.conn().execute("UPDATE node SET route_requested_at=?2 WHERE id=?1", params![node, at])?;
+        Ok(())
+    }
+
+    pub fn save_routes(&self, node: i64, config: &RouteConfig, batch: &RouteBatch) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let newest: Option<i64> =
+            tx.query_row("SELECT max(tested_at) FROM node_route WHERE node_id=?1", [node], |r| r.get(0))?;
+        if config != &read_route_config(&tx)? || newest.is_some_and(|ts| ts > batch.tested_at) {
+            return Ok(false);
+        }
+        {
+            let mut insert = tx.prepare_cached(
+                "INSERT OR REPLACE INTO node_route (node_id,carrier,family,region,tested_at,route,inferred,hops,error)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            )?;
+            for r in &batch.results {
+                insert.execute(params![
+                    node, r.carrier, r.family, config.region, batch.tested_at,
+                    r.route, r.inferred, serde_json::to_string(&r.hops)?, r.error
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// One query for the entire live snapshot. No addresses or free-form error text enter it.
+    pub fn route_summaries(&self) -> Result<HashMap<i64, Summary>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT node_id, region, tested_at, family, carrier, route, inferred FROM node_route",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut summaries = HashMap::<i64, Summary>::new();
+        while let Some(r) = rows.next()? {
+            let summary = summaries.entry(r.get(0)?).or_default();
+            summary.region = r.get(1)?;
+            summary.tested_at = r.get(2)?;
+            let family = match r.get_ref(3)?.as_str()? {
+                "v4" => &mut summary.v4,
+                _ => &mut summary.v6,
+            };
+            family.get_or_insert_default().insert(r.get(4)?, PublicLeg { route: r.get(5)?, inferred: r.get(6)? });
+        }
+        for summary in summaries.values_mut() {
+            for family in [&mut summary.v4, &mut summary.v6] {
+                if family.as_ref().is_some_and(|legs| legs.values().all(|l| l.route.is_none())) {
+                    *family = None;
+                }
+            }
+        }
+        Ok(summaries)
+    }
+
+    pub fn route_detail(&self, node: i64, pending: bool) -> Result<serde_json::Value> {
+        let conn = self.conn();
+        let mut region = read_route_config(&conn)?.region;
+        let mut tested_at: Option<i64> = None;
+        let mut results = Vec::new();
+        let mut stmt = conn.prepare_cached(
+            "SELECT region, tested_at, carrier, family, route, inferred, hops, error
+             FROM node_route WHERE node_id=?1 ORDER BY family, carrier",
+        )?;
+        let mut rows = stmt.query([node])?;
+        while let Some(r) = rows.next()? {
+            region = r.get(0)?;
+            tested_at = Some(r.get(1)?);
+            results.push(route::Leg {
+                carrier: r.get(2)?,
+                family: r.get(3)?,
+                route: r.get(4)?,
+                inferred: r.get(5)?,
+                hops: serde_json::from_str(r.get_ref(6)?.as_str()?)?,
+                error: r.get(7)?,
+            });
+        }
+        Ok(serde_json::json!({"region":region,"pending":pending,"tested_at":tested_at,"results":results}))
+    }
+
     /// Stores the GitHub allow list and drops the bindings of the logins it no
     /// longer names, both or neither: a removal stored without its prune would
     /// leave the old account bound when the name is added back.
@@ -1337,9 +1473,9 @@ impl Db {
             // placed first.
             "INSERT INTO node (id, name, token, sort, public, price, currency, billing_cycle,
                                expires_at, remark, traffic_limit, traffic_mode, traffic_reset_day, created_at,
-                               group_name, traffic_reset_time, billing_timezone, traffic_base)
+                               group_name, traffic_reset_time, billing_timezone, traffic_base, tags)
              VALUES (?14,?1,?2,(SELECT COALESCE(MIN(sort),1)-1 FROM node),?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,
-                     ?15,?16,?17)",
+                     ?15,?16,?17,?18)",
             params![
                 n.name,
                 token,
@@ -1357,7 +1493,8 @@ impl Db {
                 id,
                 n.traffic_reset_time,
                 n.billing_timezone,
-                n.traffic_base
+                n.traffic_base,
+                serde_json::to_string(&n.tags)?
             ],
         )?;
         // Created in a group, it joins that group's rows as a node moved into it
@@ -1417,6 +1554,7 @@ impl Db {
             Self::gather_into_group(&tx, ids, group)?;
         }
         {
+            let tags = n.tags.as_ref().map(serde_json::to_string).transpose()?;
             let mut update = tx.prepare(
                 "UPDATE node SET name=COALESCE(?2,name), public=COALESCE(?3,public),
                                  price=COALESCE(?4,price), currency=COALESCE(?5,currency),
@@ -1431,7 +1569,7 @@ impl Db {
                                  public_remark=COALESCE(?18,public_remark),
                                  traffic_reset_time=COALESCE(?19,traffic_reset_time),
                                  billing_timezone=COALESCE(?20,billing_timezone),
-                                 traffic_base=COALESCE(?21,traffic_base)
+                                 traffic_base=COALESCE(?21,traffic_base), tags=COALESCE(?22,tags)
                  WHERE id=?1",
             )?;
             for id in ids {
@@ -1456,7 +1594,8 @@ impl Db {
                     n.public_remark,
                     n.traffic_reset_time,
                     n.billing_timezone,
-                    n.traffic_base
+                    n.traffic_base,
+                    tags
                 ])?;
                 // Dropping the transaction uncommitted rolls back the nodes
                 // already updated.
@@ -2282,7 +2421,8 @@ impl Db {
     pub fn ping_tasks(&self) -> Result<Vec<PingTask>> {
         let conn = self.conn();
         let mut stmt =
-            conn.prepare("SELECT id, name, target, interval, auto_join FROM ping_task ORDER BY sort, id")?;
+            conn.prepare("SELECT id, name, target, interval, auto_join, carrier, family
+                          FROM ping_task ORDER BY sort, id")?;
         let tasks: Vec<PingTask> = stmt
             .query_map([], |r| {
                 Ok(PingTask {
@@ -2292,6 +2432,8 @@ impl Db {
                     interval: r.get(3)?,
                     nodes: Vec::new(),
                     auto_join: r.get(4)?,
+                    carrier: r.get(5)?,
+                    family: r.get(6)?,
                     base: None,
                 })
             })?
@@ -2338,8 +2480,9 @@ impl Db {
         let tx = conn.transaction()?;
         let id = if t.id > 0 {
             let updated = tx.execute(
-                "UPDATE ping_task SET name=?2, target=?3, interval=?4, auto_join=?5 WHERE id=?1",
-                params![t.id, t.name, t.target, t.interval, t.auto_join],
+                "UPDATE ping_task SET name=?2, target=?3, interval=?4, auto_join=?5, carrier=?6, family=?7
+                 WHERE id=?1",
+                params![t.id, t.name, t.target, t.interval, t.auto_join, t.carrier, t.family],
             )?;
             // Deleted from another session. Without this the first assignment
             // would fail on the task's foreign key and be reported against a
@@ -2352,9 +2495,9 @@ impl Db {
             // At the end.
             let id = next_id(&tx, "ping_task")?;
             tx.execute(
-                "INSERT INTO ping_task (id, name, target, interval, auto_join, sort)
-                 VALUES (?5,?1,?2,?3,?4,(SELECT COALESCE(MAX(sort),-1)+1 FROM ping_task))",
-                params![t.name, t.target, t.interval, t.auto_join, id],
+                "INSERT INTO ping_task (id, name, target, interval, auto_join, sort, carrier, family)
+                 VALUES (?5,?1,?2,?3,?4,(SELECT COALESCE(MAX(sort),-1)+1 FROM ping_task),?6,?7)",
+                params![t.name, t.target, t.interval, t.auto_join, id, t.carrier, t.family],
             )?;
             id
         };
@@ -2499,25 +2642,30 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Probe names keyed by id, for labelling one node's latency chart. Names
-    /// only: targets and node assignments remain behind `Admin`.
+    /// Probe names and carrier/family keyed by id for one node's latency chart.
     ///
     /// Restricted to the probes assigned to that node, the only ones its chart
     /// has samples to label. A probe name is operator-supplied text that
     /// routinely carries a hostname or a customer, and the rest of the table
     /// belongs to nodes this caller may not be able to see.
-    pub fn ping_task_names(&self, node_id: i64) -> Result<serde_json::Value> {
+    pub fn ping_descriptors(&self, node_id: i64) -> Result<(serde_json::Value, serde_json::Value)> {
         let conn = self.reader();
         let mut stmt = conn.prepare(
-            "SELECT id, name FROM ping_task WHERE id IN (SELECT task_id FROM ping_node WHERE node_id=?1)",
+            "SELECT id, name, carrier, family FROM ping_task
+             WHERE id IN (SELECT task_id FROM ping_node WHERE node_id=?1)",
         )?;
-        let rows = stmt.query_map([node_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let rows = stmt.query_map([node_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))
+        })?;
         let mut names = serde_json::Map::new();
+        let mut meta = serde_json::Map::new();
         for row in rows {
-            let (id, name) = row?;
+            let (id, name, carrier, family) = row?;
             names.insert(id.to_string(), serde_json::json!(name));
+            meta.insert(id.to_string(), serde_json::json!({"carrier":carrier,"family":family}));
         }
-        Ok(serde_json::Value::Object(names))
+        Ok((names.into(), meta.into()))
     }
 
     /// Files a node's probe results as `(task_id, ts, latency)`, each only under a
@@ -2825,7 +2973,7 @@ impl Db {
         }
         // The hourly tables are created by the migration below; their columns are
         // compared with the rest once it has run.
-        for table in TABLES.iter().filter(|t| !HOURLY_TABLES.contains(t)) {
+        for table in TABLES.iter().filter(|t| !MIGRATED_TABLES.contains(t)) {
             let found: i64 = candidate.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
                 [table],
@@ -2867,7 +3015,7 @@ impl Db {
         // same columns through `ALTER TABLE`, whose text never matches a fresh
         // `CREATE TABLE`. Extra columns are ignored.
         let reference = Connection::open_in_memory()?;
-        reference.execute_batch(SCHEMA)?;
+        create_schema(&reference)?;
         migrate(&reference, SCHEMA_VERSION)?;
         for table in TABLES {
             let want = columns_of(&reference, table)?;
@@ -3042,6 +3190,10 @@ fn setting(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(conn.query_row("SELECT value FROM setting WHERE key = ?1", [key], |r| r.get(0)).optional()?)
 }
 
+fn read_route_config(conn: &Connection) -> Result<RouteConfig> {
+    Ok(setting(conn, "route_targets")?.map(|s| serde_json::from_str(&s)).transpose()?.unwrap_or_default())
+}
+
 fn put_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO setting (key, value) VALUES (?1, ?2)
@@ -3060,7 +3212,7 @@ fn put_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
 const NODE_COLUMNS: &str = "id, name, public, sort, price, currency, billing_cycle, expires_at, remark, \
      public_remark, traffic_limit, traffic_base, traffic_mode, traffic_reset_day, traffic_reset_time, billing_timezone, hostname, os, kernel, arch, virt, cpu_name, \
      cpu_cores, mem_total, swap_total, disk_total, agent_version, ip, ip_other, ipv4, ipv6, country, country_pin, \
-     group_name, ipv4_pin, ipv6_pin, last_seen, notify, down_since, token";
+     group_name, ipv4_pin, ipv6_pin, last_seen, notify, down_since, token, tags, route_requested_at";
 
 fn row_to_node(r: &rusqlite::Row<'_>) -> Node {
     // A struct expression evaluates its fields in the order written, which is
@@ -3111,6 +3263,8 @@ fn row_to_node(r: &rusqlite::Row<'_>) -> Node {
         notify: n() != 0,
         down_since: n(),
         token: s(),
+        tags: serde_json::from_str(&s()).unwrap_or_default(),
+        route_requested_at: n(),
     };
     debug_assert_eq!(next.get(), r.as_ref().column_count(), "row_to_node reads every column of NODE_COLUMNS");
     node
@@ -3187,7 +3341,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap();
-            for &c in cols.iter().filter(|c| !["id", "public", "notify", "traffic_base"].contains(*c)) {
+            for &c in cols.iter().filter(|c| !["id", "public", "notify", "traffic_base", "tags"].contains(*c)) {
                 let sql = format!("UPDATE node SET {c} = ?1 WHERE id = ?2");
                 if numeric.iter().any(|x| x == c) {
                     conn.execute(&sql, rusqlite::params![at(c), id]).unwrap();
@@ -3196,7 +3350,7 @@ mod tests {
                 }
             }
             // The one value other than the default that it reads back as itself.
-            conn.execute("UPDATE node SET public = 0, notify = 1, traffic_base = 1000 WHERE id = ?1", [id])
+            conn.execute("UPDATE node SET public = 0, notify = 1, traffic_base = 1000, tags='[\"线路机\"]' WHERE id = ?1", [id])
                 .unwrap();
         }
         let n = db.node(id).unwrap().unwrap();
@@ -3242,12 +3396,14 @@ mod tests {
             (n.disk_total, "disk_total"),
             (n.last_seen, "last_seen"),
             (n.down_since, "down_since"),
+            (n.route_requested_at, "route_requested_at"),
         ];
         checked.extend(numbers.iter().map(|t| t.1));
         for (got, want) in numbers {
             assert_eq!(got, at(want), "{want}");
         }
-        checked.extend(["id", "public", "notify", "expires_at", "traffic_base"]);
+        assert_eq!(n.tags, ["线路机"]);
+        checked.extend(["id", "public", "notify", "expires_at", "traffic_base", "tags"]);
         checked.sort_unstable();
         let mut all = cols.clone();
         all.sort_unstable();
@@ -3378,7 +3534,7 @@ mod tests {
             move || {
                 let span = Span::minutes(0, 60);
                 let (metrics, pings) = (db.metrics(id, span).unwrap(), db.ping_records(id, span).unwrap().0);
-                send.send((metrics, pings, db.ping_task_names(id).unwrap())).unwrap();
+                send.send((metrics, pings, db.ping_descriptors(id).unwrap().0)).unwrap();
             }
         });
         // Bounded, so a read that does wait fails here rather than hanging the
@@ -3633,7 +3789,7 @@ mod tests {
         // From a hub carrying a schema this build has never seen.
         let _ = std::fs::remove_file(&bad);
         let newer = Connection::open(&bad).unwrap();
-        newer.execute_batch(SCHEMA).unwrap();
+        create_schema(&newer).unwrap();
         newer.execute_batch(&format!("PRAGMA user_version = {}", SCHEMA_VERSION + 1)).unwrap();
         refused("from a newer hub");
 
@@ -4881,6 +5037,13 @@ mod tests {
         release_file(&scratch.0);
         let db = Db::open(&scratch.0).unwrap();
         let fresh = Db::open(":memory:").unwrap();
+        let node = db.node(1).unwrap().unwrap();
+        assert!(node.tags.is_empty());
+        assert_eq!(node.route_requested_at, 0);
+        let task = db.ping_tasks().unwrap().remove(0);
+        assert!(task.carrier.is_none() && task.family.is_none());
+        assert!(db.route_summaries().unwrap().is_empty());
+        assert_eq!(db.route_detail(1, false).unwrap()["tested_at"], serde_json::Value::Null);
         for table in TABLES {
             assert_eq!(
                 columns_of(&db.conn(), table).unwrap(),
@@ -4892,7 +5055,7 @@ mod tests {
         // One row per table, plus the id high marks `open` records.
         assert_eq!(
             upgraded.len(),
-            TABLES.len() - HOURLY_TABLES.len() + ID_TABLES.len(),
+            TABLES.len() - MIGRATED_TABLES.len() + ID_TABLES.len(),
             "every row survives: {upgraded:#?}"
         );
 
@@ -5010,10 +5173,10 @@ mod tests {
         // The names accompany those samples and follow the same filter: a probe
         // name is operator-supplied text that routinely carries a hostname or a
         // customer.
-        assert_eq!(db.ping_task_names(id).unwrap()[&task.to_string()], "cm");
+        assert_eq!(db.ping_descriptors(id).unwrap().0[&task.to_string()], "cm");
         let other = node(&db, 1);
         assert!(
-            db.ping_task_names(other).unwrap().as_object().is_some_and(|m| m.is_empty()),
+            db.ping_descriptors(other).unwrap().0.as_object().is_some_and(|m| m.is_empty()),
             "a node the probe was never assigned to must not learn its name"
         );
     }
@@ -5095,6 +5258,7 @@ mod tests {
                 nodes,
                 auto_join: true,
                 base: Some(base),
+                ..Default::default()
             })
         };
         let assigned = |id| {

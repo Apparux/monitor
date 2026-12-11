@@ -20,6 +20,7 @@ use crate::auth::{
     authed, client_ip, current_session, hash_password, issue_session, issued_at, random_token, with_cookies,
 };
 use crate::db::{self, Db, Node, NodePatch, PingTask, Traffic, TrafficPatch};
+use crate::route::{self, Config as RouteConfig, Summary};
 use crate::zone::Zone;
 use crate::{agent_ws, App, Shared};
 
@@ -235,6 +236,8 @@ struct NodeView<'a> {
     expires_at: Option<&'a str>,
     expires_in: Option<i64>,
     group: &'a str,
+    has_ipv4: bool,
+    has_ipv6: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     hostname: Option<&'a str>,
     id: i64,
@@ -273,8 +276,10 @@ struct NodeView<'a> {
     public_remark: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     remark: Option<&'a str>,
+    route: Option<Summary>,
     sort: i64,
     swap_total: i64,
+    tags: &'a [String],
     total_rx: i64,
     total_tx: i64,
     traffic_base: u32,
@@ -370,6 +375,12 @@ fn node_view<'a>(
     let held = (node.ipv4.as_str(), node.ipv6.as_str());
     let (pin4, pin6) = (node.ipv4_pin.as_str(), node.ipv6_pin.as_str());
     let exits = [node.ip.as_str(), node.ip_other.as_str()];
+    let detected = addresses(exits, held, ("", ""));
+    let has_public = |v6, pin| {
+        std::iter::once(pin).chain(detected.iter().map(|(address, _)| *address)).any(|text| {
+            text.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6() == v6 && agent_ws::public(ip))
+        })
+    };
     // What each family shows with its own pin cleared and the other's kept,
     // for the edit form to offer as the fallback.
     let auto = |pins, v6: bool| {
@@ -382,8 +393,7 @@ fn node_view<'a>(
     };
     NodeView {
         addresses: full.then(|| {
-            addresses(exits, held, (pin4, pin6))
-                .into_iter()
+            addresses(exits, held, (pin4, pin6)).into_iter()
                 .map(|(address, source)| Address { address, source })
                 .collect()
         }),
@@ -418,6 +428,8 @@ fn node_view<'a>(
         // Named by the operator for the status page to divide the list by, so
         // public like the node's name. Empty is ungrouped.
         group: &node.group,
+        has_ipv4: has_public(false, pin4),
+        has_ipv6: has_public(true, pin6),
         hostname: private(&node.hostname),
         id: node.id,
         interval: full.then(|| current.and_then(Agent::interval)),
@@ -450,8 +462,10 @@ fn node_view<'a>(
         // Written by the operator for visitors, unlike `remark`.
         public_remark: &node.public_remark,
         remark: private(&node.remark),
+        route: None,
         sort: node.sort,
         swap_total: live("swap_total", node.swap_total),
+        tags: &node.tags,
         total_rx: traffic.total_rx,
         total_tx: traffic.total_tx,
         // How the provider counts a GB, which this node's traffic is written
@@ -480,13 +494,25 @@ fn with_visible_nodes<T>(
     // Read before the agents' lock, as the two above are: a read of the
     // database can wait on a batch commit.
     let hub = app.db.hub_zone();
+    let mut routes = app.db.route_summaries()?;
+    let retest = full || app.db.public_retest();
     let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
     let none = Traffic::default();
     let now = Utc::now();
     let views: Vec<_> = nodes
         .iter()
         .filter(|n| full || n.public)
-        .map(|n| node_view(n, agents.get(&n.id), traffic.get(&n.id).unwrap_or(&none), full, now, &hub))
+        .map(|n| {
+            let agent = agents.get(&n.id);
+            let mut view = node_view(n, agent, traffic.get(&n.id).unwrap_or(&none), full, now, &hub);
+            view.route = routes.remove(&n.id).map(|mut summary| {
+                summary.pending = agent.is_some_and(|a| a.route.pending());
+                summary.can_retest = retest && agent.is_some_and(|a| !a.tx.is_closed()) && !summary.pending
+                    && route::can_run(n.route_requested_at, now.timestamp(), full);
+                summary
+            });
+            view
+        })
         .collect();
     Ok(f(&views))
 }
@@ -603,11 +629,11 @@ pub async fn metrics(
     // many worker threads happen to exist.
     let built = tokio::task::spawn_blocking(move || {
         // Probe names accompany the samples they label, so the page needs no
-        // second request. Names only: targets and assignments remain behind
+        // second request. Names and carrier/family only: targets and assignments remain behind
         // `Admin`. Skipped when probes were not requested, since the resources tab
         // has nothing to label and this costs a turn at the reader.
-        let probes =
-            if want_ping { app.db.ping_task_names(id).unwrap_or_else(|_| json!({})) } else { json!({}) };
+        let (probes, probe_meta) =
+            if want_ping { app.db.ping_descriptors(id)? } else { (json!({}), json!({})) };
         let metrics = if want_metrics { app.db.metrics(id, span)? } else { vec![] };
         // `loss` is per probe across the whole window, alongside the per-bucket
         // `loss` on the rows. Both are required and neither replaces the other:
@@ -621,7 +647,8 @@ pub async fn metrics(
         // window holding a single point. The last point is the bucket still in
         // progress and holds only the minutes elapsed.
         anyhow::Ok(json!({
-            "metrics": metrics, "ping": ping, "probes": probes, "loss": loss, "step": span.step,
+            "metrics": metrics, "ping": ping, "probes": probes,
+            "probe_meta": probe_meta, "loss": loss, "step": span.step,
         }))
     })
     .await;
@@ -780,7 +807,7 @@ fn live_gzip(app: &App) -> axum::body::Bytes {
 
 /// Drops the cached frames so the next push rebuilds. Without it a node just
 /// added in the panel would disappear from the list until the frame expires.
-fn invalidate_snapshot(app: &App) {
+pub(crate) fn invalidate_snapshot(app: &App) {
     for frame in db::lock(&app.snapshot).iter_mut() {
         frame.at = 0;
     }
@@ -1077,6 +1104,9 @@ fn billing_error(currency: Option<&mut String>, cycle: Option<&mut String>) -> O
 /// check both the single and the batch write pass through, so the two accept
 /// exactly the same values.
 fn patch_error(node: &mut NodePatch) -> Option<&'static str> {
+    if let Some(message) = node.tags.as_deref().and_then(tags_error) {
+        return Some(message);
+    }
     if let Some(message) = node.name.as_mut().and_then(name_error) {
         return Some(message);
     }
@@ -1097,6 +1127,10 @@ fn patch_error(node: &mut NodePatch) -> Option<&'static str> {
         .or_else(|| billing_error(node.currency.as_mut(), node.billing_cycle.as_mut()))
         .or_else(|| reset_error(node.traffic_reset_time, node.billing_timezone.as_mut()))
         .or_else(|| pins(node))
+}
+
+fn tags_error(tags: &[String]) -> Option<&'static str> {
+    (tags.len() > 8 || tags.iter().any(|tag| tag.chars().count() > 16)).then_some("标签最多 8 个，每个最多 16 个字")
 }
 
 /// Checks the reset time and the billing zone, trimmed, or names the one that
@@ -1206,6 +1240,7 @@ pub async fn create_node(
     }
     let Ok(Json(mut node)) = body else { return bad("节点数据格式不对") };
     if let Some(message) = name_error(&mut node.name)
+        .or_else(|| tags_error(&node.tags))
         .or_else(|| node_limits(Some(node.traffic_reset_day), Some(node.price), Some(node.traffic_limit)))
         .or_else(|| base_error(Some(node.traffic_base)))
         .or_else(|| group_error(&mut node.group))
@@ -1443,6 +1478,7 @@ pub async fn update_node(
 pub struct BatchPatch {
     group: Option<String>,
     notify: Option<bool>,
+    tags: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -1459,14 +1495,15 @@ pub async fn update_nodes(
     body: Result<Json<NodeBatch>, JsonRejection>,
 ) -> Response {
     let Ok(Json(NodeBatch { mut ids, patch })) = body else {
-        return bad("批量修改只支持分组和通知");
+        return bad("批量修改只支持分组、通知和标签");
     };
     ids.sort_unstable();
     ids.dedup();
     if ids.is_empty() {
         return bad("没有选中节点");
     }
-    let mut patch = NodePatch { group: patch.group, notify: patch.notify, ..Default::default() };
+    let mut patch =
+        NodePatch { group: patch.group, notify: patch.notify, tags: patch.tags, ..Default::default() };
     if let Some(message) = patch_error(&mut patch) {
         return bad(message);
     }
@@ -1580,6 +1617,59 @@ pub async fn ping_tasks(_: Admin, State(app): State<Shared>) -> Response {
     }
 }
 
+pub async fn route_detail(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
+    match app.db.node(id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return no_such_node(),
+        Err(e) => return fail(e),
+    }
+    let pending = app.agents.read().unwrap_or_else(|e| e.into_inner()).get(&id)
+        .is_some_and(|a| a.route.pending());
+    match app.db.route_detail(id, pending) {
+        Ok(detail) => Json(detail).into_response(),
+        Err(e) => fail(e),
+    }
+}
+
+pub async fn route_test(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
+    request_route(&app, id, true)
+}
+
+pub async fn public_route_test(State(app): State<Shared>, Path(id): Path<i64>) -> Response {
+    request_route(&app, id, false)
+}
+
+fn request_route(app: &App, id: i64, admin: bool) -> Response {
+    if !admin && (!app.public_page() || !app.db.public_retest()) {
+        return answer(StatusCode::FORBIDDEN, "访客重测未开启");
+    }
+    // Serialize admission with other requests, session replacement and the consumption of `queued`.
+    let mut agents = app.agents.write().unwrap_or_else(|e| e.into_inner());
+    let node = match app.db.node(id) {
+        Ok(Some(node)) if admin || node.public => node,
+        Ok(_) => return no_such_node(),
+        Err(e) => return fail(e),
+    };
+    let Some(agent) = agents.get_mut(&id).filter(|a| !a.tx.is_closed()) else {
+        return answer(StatusCode::CONFLICT, "节点离线");
+    };
+    let now = Utc::now().timestamp();
+    if agent.route.pending() || !route::can_run(node.route_requested_at, now, admin) {
+        return answer(StatusCode::TOO_MANY_REQUESTS, "节点重测冷却中");
+    }
+    if let Err(tokio::sync::mpsc::error::TrySendError::Closed(())) = agent.tx.try_send(()) {
+        return answer(StatusCode::CONFLICT, "节点离线");
+    }
+    if let Err(e) = app.db.mark_route_request(id, now) {
+        return fail(e);
+    }
+    agent.route.queued = true;
+    agent.route.requested = Some(std::time::Instant::now());
+    drop(agents);
+    invalidate_snapshot(app);
+    (StatusCode::ACCEPTED, Json(json!({"pending":true}))).into_response()
+}
+
 /// As `reorder_nodes`. Nothing is pushed to the agents: the list they run is in
 /// id order, see `ping_tasks_for`.
 pub async fn reorder_ping_tasks(_: Admin, State(app): State<Shared>, Json(order): Json<Order>) -> Response {
@@ -1625,6 +1715,11 @@ const MAX_TARGET: usize = 260;
 const _: () = assert!(Db::MAX_PROBES_PER_NODE as usize * (2 * MAX_TARGET + 64) <= MAX_FRAME);
 
 pub async fn save_ping_task(_: Admin, State(app): State<Shared>, Json(mut task): Json<PingTask>) -> Response {
+    if task.carrier.as_deref().is_some_and(|c| !route::CARRIERS.contains(&c))
+        || task.family.as_deref().is_some_and(|f| !route::FAMILIES.contains(&f))
+    {
+        return bad("运营商须为 ct、cu 或 cm，地址族须为 v4 或 v6");
+    }
     // Trimmed into the stored value rather than a discarded copy: what reaches
     // the agent is `task.target`, and a trailing space from a paste passes
     // `valid_target` while `lookup_host` rejects the stored string outright,
@@ -2482,6 +2577,8 @@ pub async fn settings(
     for key in READABLE_SETTINGS {
         out.insert((*key).to_owned(), json!(app.db.get(key).unwrap_or_default()));
     }
+    out.insert("route_public_retest".into(), json!(app.db.public_retest()));
+    out.insert("route_targets".into(), app.db.route_config().ok().map_or(Value::Null, |c| json!(c)));
     // The one readable key with a default that also rejects the empty string:
     // `setting_error` below refuses "" and `save_settings` writes nothing when any
     // key fails, so answering "" for a hub where this was never set would have
@@ -2569,7 +2666,20 @@ pub async fn save_settings(
     Json(body): Json<Value>,
 ) -> Response {
     let Some(map) = body.as_object() else { return bad("设置格式不对") };
+    let config = match map.get("route_targets").map(RouteConfig::from_setting).transpose() {
+        Ok(value) => value,
+        Err(e) => return bad(&e.to_string()),
+    };
     for (key, value) in map {
+        if key == "route_targets" {
+            continue;
+        }
+        if key == "route_public_retest" {
+            if !value.is_boolean() {
+                return bad("访客重测须为布尔值");
+            }
+            continue;
+        }
         if let Some(message) = setting_error(&app, key, value) {
             return bad(&message);
         }
@@ -2578,6 +2688,16 @@ pub async fn save_settings(
     // caller receives a replacement rather than being logged out by it.
     let mut reissued = String::new();
     for (key, value) in map {
+        if key == "route_targets" {
+            continue;
+        }
+        if key == "route_public_retest" {
+            if let Err(e) = app.db.set(key, &value.to_string()) {
+                return fail(e);
+            }
+            invalidate_snapshot(&app);
+            continue;
+        }
         let value = value.as_str().unwrap_or_default();
         if key == "admin_password" {
             match hash_password(value).and_then(|h| {
@@ -2596,6 +2716,13 @@ pub async fn save_settings(
         if let Err(e) = saved {
             return fail(e);
         }
+    }
+    if let Some(config) = config {
+        if let Err(e) = app.db.set_route_config(&config) {
+            return fail(e);
+        }
+        agent_ws::push_ping_tasks(&app, None);
+        invalidate_snapshot(&app);
     }
     with_cookies(Json(json!({"ok": true})), [reissued])
 }
@@ -3077,6 +3204,142 @@ mod tests {
                 &format!("token-of-{name}"),
             )
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn route_http_and_ws_keep_full_traces_private_and_apply_node_cooldowns() {
+        use tower::ServiceExt;
+
+        let app = std::sync::Arc::new(app());
+        let id = node(&app, "listed", true);
+        let hidden = node(&app, "hidden", false);
+        let route_path = format!("/api/nodes/{id}/route");
+        let admin_path = format!("/api/nodes/{id}/route-test");
+        let public_path = format!("/api/public/nodes/{id}/route-test");
+        let request = |method, path: &str, admin| {
+            let mut req = axum::http::Request::builder().method(method).uri(path);
+            if admin {
+                req = req.header(header::COOKIE, format!("{}=operator", crate::auth::COOKIE));
+            }
+            crate::router(app.clone()).oneshot(req.body(axum::body::Body::empty()).unwrap())
+        };
+        let now = Utc::now().timestamp();
+        app.db.create_session(&sha256("operator"), now + 3600).unwrap();
+        assert_eq!(request(Method::GET, &route_path, false).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(request(Method::POST, &admin_path, false).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(request(Method::POST, &admin_path, true).await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(request(Method::POST, &public_path, false).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert!(visible_nodes(&app, false).unwrap()[0]["route"].is_null());
+
+        let mut rx = connect(&app, id, Value::Null);
+        let patch = NodePatch {
+            tags: Some(vec!["线路机".into()]),
+            ipv4_pin: Some("1.2.3.4".into()),
+            ipv6_pin: Some("fd00::5".into()),
+            ..Default::default()
+        };
+        app.db.update_node(id, &patch).unwrap();
+        let config = app.db.route_config().unwrap();
+        let results: Vec<_> = config.targets.iter().map(|t| {
+            let v4 = t.family == "v4";
+            json!({
+                "carrier": t.carrier, "family": t.family, "route": v4.then_some("9929"), "inferred": v4,
+                "hops": if v4 { vec!["218.105.5.9"] } else { vec![] }, "error": (!v4).then_some("no_ipv6")
+            })
+        }).collect();
+        let batch = route::Batch::parse(&json!({"tested_at":now,"results":results}).to_string()).unwrap();
+        app.db.save_routes(id, &config, &batch).unwrap();
+        app.db.set("route_public_retest", "true").unwrap();
+        let view = &visible_nodes(&app, false).unwrap()[0];
+        assert_eq!(view["tags"], json!(["线路机"]));
+        assert_eq!((view["has_ipv4"].as_bool(), view["has_ipv6"].as_bool()), (Some(true), Some(false)));
+        assert_eq!(view["route"]["region"], "福建");
+        assert_eq!(view["route"]["can_retest"], true);
+        assert!(view["route"]["v6"].is_null());
+        let fetched = request(Method::GET, "/api/nodes", false).await.unwrap();
+        let bytes = axum::body::to_bytes(fetched.into_body(), 65536).await.unwrap();
+        let http_frame: Value = serde_json::from_slice(&bytes).unwrap();
+        let ws_frame: Value = serde_json::from_str(&live_snapshot(&app, false)).unwrap();
+        assert_eq!(http_frame["nodes"][0]["route"], ws_frame["nodes"][0]["route"]);
+        for private in ["1.2.3.4", "fd00::5", "218.105.5.9", "hops", "no_ipv6", "error"] {
+            assert!(!http_frame.to_string().contains(private));
+            assert!(!ws_frame.to_string().contains(private));
+        }
+        let detail = request(Method::GET, &route_path, true).await.unwrap();
+        let detail = axum::body::to_bytes(detail.into_body(), 65536).await.unwrap();
+        assert!(std::str::from_utf8(&detail).unwrap().contains("218.105.5.9"));
+        let hidden_path = format!("/api/public/nodes/{hidden}/route-test");
+        assert_eq!(request(Method::POST, &hidden_path, false).await.unwrap().status(), StatusCode::NOT_FOUND);
+
+        assert_eq!(request(Method::POST, &public_path, false).await.unwrap().status(), StatusCode::ACCEPTED);
+        assert!(rx.try_recv().is_ok());
+        assert_eq!(visible_nodes(&app, false).unwrap()[0]["route"]["pending"], true);
+        assert_eq!(request(Method::POST, &admin_path, true).await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+        let _reconnected = connect(&app, id, Value::Null);
+        app.db.mark_route_request(id, now - 61).unwrap();
+        assert_eq!(request(Method::POST, &public_path, false).await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(request(Method::POST, &admin_path, true).await.unwrap().status(), StatusCode::ACCEPTED);
+        assert!(!route::can_run(now - 1_799, now, false));
+        assert!(route::can_run(now - 1_800, now, false));
+        assert!(!route::can_run(now - 59, now, true));
+        assert!(route::can_run(now - 60, now, true));
+    }
+
+    #[tokio::test]
+    async fn tags_and_ping_metadata_round_trip_without_publishing_targets() {
+        let app = std::sync::Arc::new(app());
+        let ids = vec![node(&app, "one", true), node(&app, "two", true)];
+        let update = |tags| {
+            let patch = BatchPatch { tags: Some(tags), ..Default::default() };
+            update_nodes(Admin, State(app.clone()), Ok(Json(NodeBatch { ids: ids.clone(), patch })))
+        };
+        let tags = vec!["路".repeat(16); 8];
+        assert_eq!(update(tags.clone()).await.status(), StatusCode::OK);
+        assert_eq!(update(vec!["路".repeat(17)]).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(update(vec!["a".into(); 9]).await.status(), StatusCode::BAD_REQUEST);
+        assert!(ids.iter().all(|id| app.db.node(*id).unwrap().unwrap().tags == tags));
+        let t = PingTask {
+            name: "福建电信".into(),
+            target: "1.1.1.1:443".into(),
+            interval: 60,
+            nodes: vec![ids[0]],
+            carrier: Some("ct".into()),
+            family: Some("v4".into()),
+            ..Default::default()
+        };
+        let response = save_ping_task(Admin, State(app.clone()), Json(t)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let task = app.db.ping_tasks().unwrap().remove(0);
+        assert_eq!(task.carrier.as_deref(), Some("ct"));
+        assert_eq!(task.family.as_deref(), Some("v4"));
+        let (names, meta) = app.db.ping_descriptors(ids[0]).unwrap();
+        assert_eq!(names[task.id.to_string()], "福建电信");
+        assert_eq!(meta[task.id.to_string()], json!({"carrier":"ct","family":"v4"}));
+        assert_eq!(app.db.ping_descriptors(ids[1]).unwrap(), (json!({}), json!({})));
+    }
+
+    #[tokio::test]
+    async fn route_settings_reach_the_wire_and_clear_back_to_fujian() {
+        let app = std::sync::Arc::new(app());
+        let save = |body| save_settings(Admin, State(app.clone()), HeaderMap::new(), Json(body));
+        let Json(settings) = settings(Admin, State(app.clone()), peer(), HeaderMap::new()).await;
+        assert_eq!(settings["route_public_retest"], false);
+        assert_eq!(settings["route_targets"]["region"], "福建");
+        let mut config = settings["route_targets"].clone();
+        config["region"] = json!("厦门");
+        config["targets"][0]["host"] = json!("ct.example.org");
+        assert_eq!(save(json!({"route_targets":config,"route_public_retest":true})).await.status(), StatusCode::OK);
+        let saved = app.db.route_config().unwrap();
+        assert_eq!(saved.region, "厦门");
+        let frame: Value = serde_json::from_str(&saved.frame()).unwrap();
+        assert_eq!(frame["method"], "route.targets");
+        assert_eq!(frame["params"]["interval_secs"], 43_200);
+        assert_eq!(frame["params"]["targets"], config["targets"]);
+        config["targets"][0] = config["targets"][1].clone();
+        assert_eq!(save(json!({"route_targets":config,"route_public_retest":false})).await.status(), StatusCode::BAD_REQUEST);
+        assert!(app.db.public_retest());
+        assert_eq!(save(json!({"route_targets":null})).await.status(), StatusCode::OK);
+        assert_eq!(app.db.route_config().unwrap(), RouteConfig::default());
     }
 
     /// A chart request costs roughly the same whatever it spans. This path
@@ -3962,6 +4225,8 @@ mod tests {
             "expires_at",
             "expires_in",
             "group",
+            "has_ipv4",
+            "has_ipv6",
             "id",
             "kernel",
             "last_seen",
@@ -3978,8 +4243,10 @@ mod tests {
             "price",
             "public",
             "public_remark",
+            "route",
             "sort",
             "swap_total",
+            "tags",
             "total_rx",
             "total_tx",
             "traffic_base",

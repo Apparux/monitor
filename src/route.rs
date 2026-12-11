@@ -11,19 +11,14 @@ pub const FAMILIES: [&str; 2] = ["v4", "v6"];
 const LABELS: [&str; 9] = ["CN2 GIA", "CN2 GT", "163", "CTG", "9929", "4837", "CMIN2", "CMI", "unknown"];
 pub const DEFAULT_REGION: &str = "福建";
 
-// Fujian carrier resolvers (the probes send no DNS queries): https://www.51dns.com/dns/public
-// The Fuzhou AS4837 interface appears at hop seven in the Taiwan trace and fifteen in the Tokyo trace.
-// The nationwide Unicom IPv6 resolver can terminate in another province.
-// https://blog.iks.moe/posts/google-cloud-asia-east1-network-2026/#9
-// https://blog.iks.moe/posts/akamai-connected-cloud-linode-jp-tyo-3-nanode-2026/#13
-// https://stat.ripe.net/data/network-info/data.json?resource=2408:8000:da01:1::b
+// The agent resolves each Zstatic Fujian target in the requested address family at probe time.
 const FUJIAN: [(&str, &str, &str); 6] = [
-    ("ct", "v4", "218.85.152.99"),
-    ("cu", "v4", "218.104.128.106"),
-    ("cm", "v4", "211.138.151.161"),
-    ("ct", "v6", "240e:14:6000::1"),
-    ("cu", "v6", "2408:8000:da01:1::b"),
-    ("cm", "v6", "2409:8034:2000::1"),
+    ("ct", "v4", "fj-ct-v4.ip.zstaticcdn.com"),
+    ("cu", "v4", "fj-cu-v4.ip.zstaticcdn.com"),
+    ("cm", "v4", "fj-cm-v4.ip.zstaticcdn.com"),
+    ("ct", "v6", "fj-ct-v6.ip.zstaticcdn.com"),
+    ("cu", "v6", "fj-cu-v6.ip.zstaticcdn.com"),
+    ("cm", "v6", "fj-cm-v6.ip.zstaticcdn.com"),
 ];
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -226,6 +221,9 @@ mod tests {
             {"carrier": "cu", "family": "v4", "host": "unicom.example.org"}
         ]});
         let mut expected = Config::default();
+        for target in &expected.targets {
+            assert_eq!(target.host, format!("fj-{}-{}.ip.zstaticcdn.com", target.carrier, target.family));
+        }
         expected.targets[5].host = "2001:db8::6".into();
         expected.targets[1].host = "unicom.example.org".into();
         for setting in [&input, &Value::String(input.to_string())] {

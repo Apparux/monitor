@@ -41,11 +41,26 @@ pub struct Config {
     pub targets: [Target; 6],
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingOverrides<'a> {
+    #[serde(default)]
+    region: &'a str,
+    #[serde(default = "default_interval_secs")]
+    interval_secs: u32,
+    #[serde(default)]
+    targets: Vec<Target>,
+}
+
+fn default_interval_secs() -> u32 {
+    43_200
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             region: DEFAULT_REGION.into(),
-            interval_secs: 43_200,
+            interval_secs: default_interval_secs(),
             targets: FUJIAN.map(|(carrier, family, host)| Target {
                 carrier: carrier.into(),
                 family: family.into(),
@@ -55,14 +70,13 @@ impl Default for Config {
     }
 }
 
-fn six_pairs<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> Result<()> {
-    let mut seen = [[false; 3]; 2];
-    for (carrier, family) in pairs {
-        let c = CARRIERS.iter().position(|&c| c == carrier).context("运营商须为 ct、cu 或 cm")?;
-        let f = FAMILIES.iter().position(|&f| f == family).context("地址族须为 v4 或 v6")?;
-        ensure!(!std::mem::replace(&mut seen[f][c], true), "运营商和地址族重复");
-    }
-    Ok(())
+fn claim_target_slot(carrier: &str, family: &str, seen: &mut [bool; 6]) -> Result<usize> {
+    let slot = FUJIAN
+        .iter()
+        .position(|&(c, f, _)| c == carrier && f == family)
+        .context("运营商须为 ct、cu 或 cm，地址族须为 v4 或 v6")?;
+    ensure!(!std::mem::replace(&mut seen[slot], true), "运营商和地址族重复");
+    Ok(slot)
 }
 
 impl Config {
@@ -78,18 +92,25 @@ impl Config {
             }
             other => other,
         };
-        ensure!(value.is_object(), "回程设置需要包含 region 和 targets 的对象");
-        let mut config = Self::deserialize(value).context("回程设置需要六个目标的 JSON 对象")?;
-        config.region = config.region.trim().to_owned();
+        ensure!(value.is_object(), "回程设置需要 JSON 对象");
+        let overrides = SettingOverrides::deserialize(value).context("回程设置格式错误")?;
+        let region = overrides.region.trim();
         ensure!(
-            !config.region.is_empty()
-                && config.region.chars().count() <= 32
-                && !config.region.chars().any(char::is_control),
-            "地区名称须为 1 到 32 个字符"
+            region.chars().count() <= 32 && !region.chars().any(char::is_control),
+            "地区名称最多 32 个字符，不能含控制字符"
         );
-        ensure!(config.interval_secs > 0, "回程检测周期须为正数");
-        six_pairs(config.targets.iter().map(|t| (t.carrier.as_str(), t.family.as_str())))?;
-        for t in &config.targets {
+        ensure!(overrides.interval_secs > 0, "回程检测周期须为正数");
+        let mut config = Self { interval_secs: overrides.interval_secs, ..Self::default() };
+        if !region.is_empty() {
+            config.region = region.to_owned();
+        }
+        // Complete configurations have always kept the order chosen by the caller.
+        let complete = overrides.targets.len() == config.targets.len();
+        let mut seen = [false; 6];
+        for (index, target) in overrides.targets.into_iter().enumerate() {
+            let slot = claim_target_slot(&target.carrier, &target.family, &mut seen)?;
+            let t = &mut config.targets[if complete { index } else { slot }];
+            *t = target;
             if let Ok(ip) = t.host.parse::<IpAddr>() {
                 ensure!(ip.is_ipv6() == (t.family == "v6"), "目标地址与地址族不符");
                 continue;
@@ -140,8 +161,9 @@ impl Batch {
         ensure!(raw.trim_start().starts_with('{'), "route.result must be an object");
         let batch: Self = serde_json::from_str(raw)?;
         ensure!(batch.tested_at > 0, "invalid tested_at");
-        six_pairs(batch.results.iter().map(|r| (r.carrier.as_str(), r.family.as_str())))?;
+        let mut seen = [false; 6];
         for r in &batch.results {
+            claim_target_slot(&r.carrier, &r.family, &mut seen)?;
             ensure!(r.route.as_deref().is_none_or(|v| LABELS.contains(&v)), "unknown route label");
             ensure!(r.route.is_some() || (r.error.is_some() && !r.inferred), "missing route or error");
             if r.error.as_deref() == Some("no_ipv6") {
@@ -190,5 +212,30 @@ impl Run {
     pub fn pending(&self) -> bool {
         // The agent finishes within 31s. A connected older agent may ignore route.run entirely.
         self.requested.is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_settings_fill_the_unspecified_fujian_targets() {
+        let input = json!({"region": "", "targets": [
+            {"carrier": "cm", "family": "v6", "host": "2001:db8::6"},
+            {"carrier": "cu", "family": "v4", "host": "unicom.example.org"}
+        ]});
+        let mut expected = Config::default();
+        expected.targets[5].host = "2001:db8::6".into();
+        expected.targets[1].host = "unicom.example.org".into();
+        for setting in [&input, &Value::String(input.to_string())] {
+            let config = Config::from_setting(setting).unwrap();
+            assert_eq!(config.region, "福建");
+            assert_eq!(config.interval_secs, 43_200);
+            assert_eq!(config.targets, expected.targets);
+        }
+        assert_eq!(Config::from_setting(&json!({"targets": []})).unwrap(), Config::default());
+        let duplicate = json!({"targets": [input["targets"][0], input["targets"][0]]});
+        assert!(Config::from_setting(&duplicate).is_err());
     }
 }

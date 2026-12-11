@@ -1,6 +1,42 @@
 /// <reference types="node" />
 import assert from "node:assert/strict"
-import { badIfaceName, behind, byName, changes, configFields, configForm, configOverrides, configSections, configValues, currentIface, fits, GIB, gbOf, groupsOf, ifaceChoice, ifaceSpec, inGroup, keepOrder, loopbackOrigin, outdatedAgents, provisioningSite, provisionRefusal, shortAddress, trafficCorrection, upload, CHUNK } from "./api.ts"
+import {
+  badIfaceName,
+  behind,
+  byName,
+  changes,
+  CHUNK,
+  configFields,
+  configForm,
+  configOverrides,
+  configSections,
+  configValues,
+  currentIface,
+  encodeRoutePublicRetest,
+  fits,
+  gbOf,
+  GIB,
+  groupsOf,
+  ifaceChoice,
+  ifaceSpec,
+  inGroup,
+  isRoutePublicRetestEnabled,
+  keepOrder,
+  loopbackOrigin,
+  normalizeNodeRouteDetail,
+  normalizeTags,
+  outdatedAgents,
+  parseRouteTargetsText,
+  provisioningSite,
+  provisionRefusal,
+  routeBadgeClass,
+  serializeRouteTargetsConfig,
+  shortAddress,
+  tagsOf,
+  trafficCorrection,
+  upload,
+  validateTags,
+} from "./api.ts"
 import { addMonths, bytes, clockSeconds, clockTime, hubZoneName, utcOffset, zoneOffset } from "./format.ts"
 
 // The same results as the hub's roll-over, which uses chrono's checked_add_months.
@@ -221,3 +257,74 @@ for (const start of [twins, [...twins].reverse()]) {
   await upload("/db/restore", new File([new Uint8Array(CHUNK)], "b.db"), undefined, abort.signal)
   assert.deepEqual(signals, [undefined])
 }
+
+// Node tags: trim, dedupe, enforce max 8 tags and <=16 Unicode chars per tag.
+assert.deepEqual(normalizeTags([" 线路机 ", "双栈", "线路机", ""]), ["线路机", "双栈"])
+assert.equal(validateTags(["线路机", "CN2 GIA"]), null)
+assert.ok(validateTags(Array.from({ length: 9 }, (_, i) => `t${i}`))?.includes("8"))
+assert.ok(validateTags(["一二三四五六七八九十一二三四五六七"])?.includes("16"))
+assert.deepEqual(tagsOf([{ tags: ["线路机", "双栈"] }, { tags: ["双栈", "大盘鸡"] }, {}]), ["线路机", "双栈", "大盘鸡"])
+
+// Route detail parser accepts both flat `results` array and nested `v4`/`v6` map shapes.
+{
+  const flat = normalizeNodeRouteDetail({
+    tested_at: 1765359000,
+    region: "福建",
+    pending: false,
+    results: [
+      { carrier: "ct", family: "v4", route: "CN2 GIA", inferred: true, hops: ["59.43.1.1"], error: null },
+      { carrier: "ct", family: "v6", route: null, inferred: false, hops: [], error: "no_ipv6" },
+    ],
+  })
+  assert.equal(flat.region, "福建")
+  assert.equal(flat.tested_at, 1765359000)
+  assert.equal(flat.results.length, 2)
+  assert.equal(flat.results[0].route, "CN2 GIA")
+  assert.equal(flat.results[1].error, "no_ipv6")
+
+  const nested = normalizeNodeRouteDetail({
+    tested_at: 1765359100,
+    v4: { cu: { route: "9929", inferred: false, hops: ["219.158.1.1"], error: null } },
+  })
+  assert.equal(nested.region, "福建")
+  assert.equal(nested.results.length, 1)
+  assert.equal(nested.results[0].carrier, "cu")
+  assert.equal(nested.results[0].family, "v4")
+  assert.equal(nested.results[0].route, "9929")
+}
+
+// Route settings encoding & route_targets JSON round-trip.
+assert.equal(isRoutePublicRetestEnabled(true), true)
+assert.equal(isRoutePublicRetestEnabled("true"), true)
+assert.equal(isRoutePublicRetestEnabled("on"), true)
+assert.equal(isRoutePublicRetestEnabled("false"), false)
+assert.equal(isRoutePublicRetestEnabled("off"), false)
+assert.equal(encodeRoutePublicRetest(true, "off"), "on")
+assert.equal(encodeRoutePublicRetest(true, false), true)
+assert.equal(encodeRoutePublicRetest(true, ""), "true")
+
+{
+  const emptyParsed = parseRouteTargetsText("")
+  assert.equal(emptyParsed.ok, true)
+  assert.equal(parseRouteTargetsText("{bad").ok, false)
+
+  const text = serializeRouteTargetsConfig({
+    region: "福建",
+    interval_secs: 43200,
+    targets: [{ carrier: "ct", family: "v4", host: "1.2.3.4" }],
+  })
+  const parsed = parseRouteTargetsText(text)
+  assert.equal(parsed.ok, true)
+  if (parsed.ok) {
+    assert.equal(parsed.config.region, "福建")
+    assert.equal(parsed.config.interval_secs, 43200)
+    assert.deepEqual(parsed.config.targets, [{ carrier: "ct", family: "v4", host: "1.2.3.4" }])
+  }
+}
+
+assert.ok(routeBadgeClass("CN2 GIA").includes("orange"))
+assert.ok(routeBadgeClass("9929").includes("purple"))
+assert.ok(routeBadgeClass("CMIN2").includes("cyan"))
+assert.ok(routeBadgeClass("163").includes("blue"))
+assert.ok(routeBadgeClass("4837").includes("red"))
+assert.ok(routeBadgeClass("unknown").includes("zinc"))

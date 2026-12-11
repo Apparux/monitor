@@ -20,9 +20,9 @@ export function useSettings(quiet = false) {
   useEffect(() => { api<Settings>("/settings").then(setS).catch((e: Error) => quiet || toast.error(e.message)) }, [quiet])
   return {
     s,
-    set: (k: string, v: string) => setS((old) => ({ ...(old ?? {}), [k]: v })),
+    set: (k: string, v: string | boolean) => setS((old) => ({ ...(old ?? {}), [k]: v })),
     // Resolves to whether the hub took the patch; a failure is already toasted.
-    save: async (patch: Record<string, string>, done = "已保存") => {
+    save: async (patch: Record<string, string | boolean>, done = "已保存") => {
       try {
         await api("/settings", { method: "PUT", body: JSON.stringify(patch) })
       } catch (e) {

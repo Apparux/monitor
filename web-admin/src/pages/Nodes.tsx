@@ -1,5 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
-import { ArrowDownAZ, Copy, Download, Layers, Pencil, Plus, Server, Trash2 } from "lucide-react"
+import { ArrowDownAZ, Copy, Download, Layers, Pencil, Plus, Route, Server, Tag, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 
 import { Badge } from "@/components/ui/badge"
@@ -12,12 +12,26 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Command, ConfirmDialog, copy, Segments } from "@/components/common"
 import { DragHandle, useDragOrder } from "@/components/drag"
 import { GroupFilter, nameText, NodeSearch, searchNodes, useGroupFilter } from "@/components/pickers"
-import { api, byName, groupsOf, inGroup, keepOrder, type Node, shortAddress, type Source } from "@/lib/api"
+import {
+  api,
+  byName,
+  CARRIER_SHORT_LABELS,
+  groupsOf,
+  inGroup,
+  keepOrder,
+  ROUTE_CARRIERS,
+  routeBadgeClass,
+  shortAddress,
+  type Node,
+  type NodeRouteSummary,
+  type Source,
+} from "@/lib/api"
 import { uninstallCommand } from "@/lib/commands"
 import { bytes, FOREVER, money, uptime } from "@/lib/format"
 import { useSettings } from "@/lib/settings"
 import { InstallDialog, RegisterDialog, useRegisterWindow } from "@/pages/Install"
-import { CreateNode, GroupDialog, NodeForm } from "@/pages/NodeDialogs"
+import { CreateNode, GroupDialog, NodeForm, TagsDialog } from "@/pages/NodeDialogs"
+import { NodeRouteDialog } from "@/pages/NodeRouteDialog"
 
 const SOURCES: Record<Source, string> = {
   manual: "手动填写",
@@ -89,7 +103,7 @@ function trafficTone(n: Node, warnAt: number) {
   return n.month_used * 100 >= n.traffic_limit * warnAt ? "text-near" : ""
 }
 
-type RowAction = "install" | "edit" | "delete"
+type RowAction = "install" | "edit" | "delete" | "route"
 type RowEvents = {
   handle: (id: number) => Pick<React.ComponentProps<"button">, "onPointerDown" | "onKeyDown">
   open: (action: RowAction, id: number) => void
@@ -100,6 +114,8 @@ type RowProps = {
   country: string
   countryPin: boolean
   group: string
+  tags: string[]
+  route: NodeRouteSummary | null
   addresses: NonNullable<Node["addresses"]>
   online: boolean
   isPublic: boolean
@@ -159,6 +175,38 @@ const NodeRow = memo(
                 )}
               </div>
               {p.group && <div className="text-xs text-balance text-muted-foreground">{p.group}</div>}
+              {p.tags.length > 0 && (
+                <div className="mt-1 flex flex-wrap gap-1">
+                  {p.tags.map((tag) => (
+                    <Badge key={tag} variant="secondary" className="h-4.5 px-1.5 text-[11px] font-normal">
+                      {tag}
+                    </Badge>
+                  ))}
+                </div>
+              )}
+              {p.route && (p.route.v4 || p.route.v6) && (
+                <button
+                  type="button"
+                  onClick={() => p.events.open("route", p.id)}
+                  title="查看完整回程线路与跳点"
+                  className="mt-1 flex flex-wrap items-center gap-1 text-left transition-opacity hover:opacity-80"
+                >
+                  {ROUTE_CARRIERS.map((carrier) => {
+                    const familyMap = p.route?.v4 ?? p.route?.v6
+                    const entry = familyMap?.[carrier]
+                    if (!entry?.route) return null
+                    const label = `${entry.route}${entry.inferred ? "*" : ""}`
+                    return (
+                      <span
+                        key={carrier}
+                        className={`inline-flex items-center rounded border px-1 py-0 text-[10px] leading-4 font-medium ${routeBadgeClass(entry.route)}`}
+                      >
+                        {CARRIER_SHORT_LABELS[carrier]} {label}
+                      </span>
+                    )
+                  })}
+                </button>
+              )}
             </div>
           </div>
         </TableCell>
@@ -206,6 +254,9 @@ const NodeRow = memo(
         </TableCell>
         <TableCell className="hidden text-sm xl:table-cell">{p.expires}</TableCell>
         <TableCell className="text-right whitespace-nowrap">
+          <Button variant="ghost" size="icon" onClick={() => p.events.open("route", p.id)} title="回程线路" aria-label="回程线路">
+            <Route />
+          </Button>
           <Button variant="ghost" size="icon" disabled={p.refused} onClick={() => p.events.open("install", p.id)} title="安装 Agent" aria-label="安装 Agent">
             <Download />
           </Button>
@@ -219,9 +270,11 @@ const NodeRow = memo(
       </TableRow>
     )
   },
-  // Every prop but the address list is a string, number or flag, or is created once.
+  // Every prop but the address/tags/route fields is a string, number or flag, or is created once.
   (a, b) => (Object.keys(a) as (keyof RowProps)[]).every((k) =>
-    k === "addresses" ? JSON.stringify(a.addresses) === JSON.stringify(b.addresses) : a[k] === b[k]),
+    k === "addresses" || k === "tags" || k === "route"
+      ? JSON.stringify(a[k]) === JSON.stringify(b[k])
+      : a[k] === b[k]),
 )
 
 export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refresh: () => void; site: string; refusal: string }) {
@@ -230,6 +283,7 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
   const expiryDays = Number(settings?.notify_expiry) || 7
   const [creating, setCreating] = useState(false)
   const [editing, setEditing] = useState<Node | null>(null)
+  const [routeNodeId, setRouteNodeId] = useState<number | null>(null)
   const [installing, setInstalling] = useState<Node | null>(null)
   const [registering, setRegistering] = useState(false)
   const reg = useRegisterWindow()
@@ -239,6 +293,7 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
   const [group, setGroup] = useGroupFilter(nodes)
   const [status, setStatus] = useState("all")
   const [grouping, setGrouping] = useState(false)
+  const [tagging, setTagging] = useState(false)
   const [sorting, setSorting] = useState(false)
   // A row to bring into view once the list shows it: a new node, which lands
   // first while the list may be scrolled far down; or one that joined a group,
@@ -320,7 +375,12 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
   useLayoutEffect(() => { live.current = { drag, searching, locked, nodes } })
   const [events] = useState<RowEvents>(() => {
     const target = (id: number) => (live.current.searching ? live.current.locked : live.current.drag.handle(id))
-    const open = { install: setInstalling, edit: setEditing, delete: setDeleting }
+    const open = {
+      install: setInstalling,
+      edit: setEditing,
+      delete: setDeleting,
+      route: (n: Node) => setRouteNodeId(n.id),
+    }
     return {
       handle: (id) => ({
         onPointerDown: (e) => target(id).onPointerDown(e),
@@ -394,6 +454,9 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
         <Button variant="outline" disabled={!nodes.length} onClick={() => setGrouping(true)}>
           <Layers /> 分组
         </Button>
+        <Button variant="outline" disabled={!nodes.length} onClick={() => setTagging(true)}>
+          <Tag /> 标签
+        </Button>
         {/* An open window is visible from the list itself, so nobody has to
             remember they left one open. */}
         <Button variant="outline" disabled={!!refusal} onClick={() => { reg.sync(); setRegistering(true) }}>
@@ -449,6 +512,8 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
                   country={n.country}
                   countryPin={!!n.country_pin}
                   group={n.group ?? ""}
+                  tags={n.tags ?? []}
+                  route={n.route ?? null}
                   addresses={n.addresses ?? []}
                   online={n.online}
                   isPublic={n.public}
@@ -501,6 +566,17 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
         />
       )}
       {grouping && <GroupDialog nodes={drag.order} onClose={() => setGrouping(false)} onSaved={followGroup} />}
+      {tagging && <TagsDialog nodes={drag.order} onClose={() => setTagging(false)} onSaved={refresh} />}
+      {routeNodeId !== null && (() => {
+        const activeRouteNode = nodes.find((n) => n.id === routeNodeId)
+        return activeRouteNode ? (
+          <NodeRouteDialog
+            node={activeRouteNode}
+            onClose={() => setRouteNodeId(null)}
+            onRetested={refresh}
+          />
+        ) : null
+      })()}
       {registering && <RegisterDialog site={site} reg={reg} onClose={() => { setRegistering(false); refresh() }} />}
 
       {installing && (

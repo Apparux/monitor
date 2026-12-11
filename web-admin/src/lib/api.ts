@@ -1,5 +1,63 @@
 import { useEffect, useState } from "react"
 
+export type RouteCarrier = "ct" | "cu" | "cm"
+export type RouteFamily = "v4" | "v6"
+
+export type NodeRouteEntry = {
+  route: string | null
+  inferred: boolean
+}
+
+export type NodeRouteFamilyMap = {
+  ct?: NodeRouteEntry | null
+  cu?: NodeRouteEntry | null
+  cm?: NodeRouteEntry | null
+}
+
+export type NodeRouteSummary = {
+  tested_at: number
+  region?: string | null
+  pending: boolean
+  can_retest: boolean
+  v4: NodeRouteFamilyMap | null
+  v6: NodeRouteFamilyMap | null
+}
+
+export type RouteProbeResultItem = {
+  carrier: RouteCarrier
+  family: RouteFamily
+  route: string | null
+  inferred: boolean
+  hops: string[]
+  error: string | null
+}
+
+export type NodeRouteDetail = {
+  tested_at: number | null
+  region: string
+  pending: boolean
+  results: RouteProbeResultItem[]
+}
+
+export type RouteTargetEntry = {
+  carrier: RouteCarrier
+  family: RouteFamily
+  host: string
+}
+
+export type RouteTargetsConfig = {
+  region: string
+  interval_secs: number | null
+  targets: RouteTargetEntry[]
+}
+
+export const DEFAULT_ROUTE_REGION = "福建"
+export const MAX_NODE_TAGS = 8
+export const MAX_NODE_TAG_CHARS = 16
+export const ROUTE_CARRIERS: readonly RouteCarrier[] = ["ct", "cu", "cm"] as const
+export const ROUTE_FAMILIES: readonly RouteFamily[] = ["v4", "v6"] as const
+export const CARRIER_LABELS: Record<RouteCarrier, string> = { ct: "电信", cu: "联通", cm: "移动" }
+export const CARRIER_SHORT_LABELS: Record<RouteCarrier, string> = { ct: "电", cu: "联", cm: "移" }
 export type Metrics = {
   /** The agent's `--iface`, empty for the default rules; absent from an agent predating it. */
   iface?: string
@@ -93,9 +151,245 @@ export type Node = {
   public_remark?: string
   /** Panel only. Whether going offline and returning are announced. */
   notify?: boolean
+  /** Custom node tags (<=16 chars each, up to 8). */
+  tags?: string[]
+  /** Public IPv4/IPv6 presence flags. */
+  has_ipv4?: boolean
+  has_ipv6?: boolean
+  /** Public summary of traceroute probe results. */
+  route?: NodeRouteSummary | null
 }
 
-export type PingTask = { id: number; name: string; target: string; interval: number; nodes: number[]; auto_join: boolean }
+export type PingTask = {
+  id: number
+  name: string
+  target: string
+  interval: number
+  nodes: number[]
+  auto_join: boolean
+  carrier?: RouteCarrier | null
+  family?: RouteFamily | null
+}
+
+/** Trim, drop blanks, and deduplicate node tags while preserving order. */
+export function normalizeTags(raw: readonly string[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    const t = item.trim()
+    if (!t || seen.has(t)) continue
+    seen.add(t)
+    out.push(t)
+  }
+  return out
+}
+
+/** Contract validation: each tag <= 16 Unicode chars, up to 8 tags per node. */
+export function validateTags(tags: readonly string[]): string | null {
+  if (tags.length > MAX_NODE_TAGS) return `最多只能设置 ${MAX_NODE_TAGS} 个标签`
+  for (const tag of tags) {
+    if ([...tag].length > MAX_NODE_TAG_CHARS) {
+      return `标签「${tag}」超过 ${MAX_NODE_TAG_CHARS} 个字符`
+    }
+  }
+  return null
+}
+
+/** Every tag currently in use across nodes, in first-seen order. */
+export function tagsOf(nodes: Pick<Node, "tags">[]): string[] {
+  return normalizeTags(nodes.flatMap((n) => n.tags ?? []))
+}
+
+export function isRouteCarrier(v: unknown): v is RouteCarrier {
+  return v === "ct" || v === "cu" || v === "cm"
+}
+
+export function isRouteFamily(v: unknown): v is RouteFamily {
+  return v === "v4" || v === "v6"
+}
+
+/** Route badge color tokens strictly matching docs/route-probe-contract.md. */
+export function routeBadgeClass(route: string | null | undefined): string {
+  const r = (route ?? "").trim().toUpperCase()
+  if (!r || r === "UNKNOWN") {
+    return "border-zinc-500/25 bg-zinc-500/10 text-zinc-600 dark:text-zinc-400"
+  }
+  if (r.includes("CN2")) {
+    return "border-orange-500/30 bg-orange-500/12 text-orange-700 dark:text-orange-300"
+  }
+  if (r.includes("9929") || r === "CUII") {
+    return "border-purple-500/30 bg-purple-500/12 text-purple-700 dark:text-purple-300"
+  }
+  if (r.includes("CMIN2") || r.includes("CMI")) {
+    return "border-cyan-500/30 bg-cyan-500/12 text-cyan-700 dark:text-cyan-300"
+  }
+  if (r.includes("CTG") || r.includes("163")) {
+    return "border-blue-500/30 bg-blue-500/12 text-blue-700 dark:text-blue-300"
+  }
+  if (r.includes("4837")) {
+    return "border-red-500/30 bg-red-500/12 text-red-700 dark:text-red-300"
+  }
+  return "border-zinc-500/25 bg-zinc-500/10 text-zinc-600 dark:text-zinc-400"
+}
+
+/**
+ * Normalizes GET /api/nodes/{id}/route whether the hub returns a flat
+ * `{ tested_at, region?, pending?, results: [...] }` array or a nested
+ * `{ tested_at, region?, pending?, v4: {...}, v6: {...} }` object.
+ */
+export function normalizeNodeRouteDetail(raw: unknown): NodeRouteDetail {
+  const empty: NodeRouteDetail = {
+    tested_at: null,
+    region: DEFAULT_ROUTE_REGION,
+    pending: false,
+    results: [],
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty
+  const obj = raw as Record<string, unknown>
+  const testedAt =
+    typeof obj.tested_at === "number" && Number.isFinite(obj.tested_at) && obj.tested_at > 0
+      ? obj.tested_at
+      : null
+  const region =
+    typeof obj.region === "string" && obj.region.trim()
+      ? obj.region.trim()
+      : DEFAULT_ROUTE_REGION
+  const pending = obj.pending === true
+  const results: RouteProbeResultItem[] = []
+
+  const parseItem = (
+    item: unknown,
+    fallbackCarrier?: RouteCarrier,
+    fallbackFamily?: RouteFamily,
+  ): RouteProbeResultItem | null => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null
+    const rec = item as Record<string, unknown>
+    const carrier = isRouteCarrier(rec.carrier) ? rec.carrier : fallbackCarrier
+    const family = isRouteFamily(rec.family) ? rec.family : fallbackFamily
+    if (!carrier || !family) return null
+    const route =
+      typeof rec.route === "string" && rec.route.trim() ? rec.route.trim() : null
+    const hops = Array.isArray(rec.hops)
+      ? rec.hops.filter((h): h is string => typeof h === "string" && h.trim().length > 0)
+      : []
+    const error =
+      typeof rec.error === "string" && rec.error.trim() ? rec.error.trim() : null
+    return {
+      carrier,
+      family,
+      route,
+      inferred: rec.inferred === true,
+      hops,
+      error,
+    }
+  }
+
+  if (Array.isArray(obj.results)) {
+    for (const entry of obj.results) {
+      const parsed = parseItem(entry)
+      if (parsed) results.push(parsed)
+    }
+  } else {
+    for (const family of ROUTE_FAMILIES) {
+      const familyMap = obj[family]
+      if (!familyMap || typeof familyMap !== "object" || Array.isArray(familyMap)) continue
+      for (const carrier of ROUTE_CARRIERS) {
+        const parsed = parseItem((familyMap as Record<string, unknown>)[carrier], carrier, family)
+        if (parsed) results.push(parsed)
+      }
+    }
+  }
+
+  return { tested_at: testedAt, region, pending, results }
+}
+
+/** Reads `route_public_retest` across bool, "true"/"false", and "on"/"off" encodings. */
+export function isRoutePublicRetestEnabled(value: unknown): boolean {
+  return value === true || value === "true" || value === "on" || value === "1" || value === 1
+}
+
+/** Encodes `route_public_retest` preserving the hub's existing wire convention. */
+export function encodeRoutePublicRetest(enabled: boolean, original: unknown): string | boolean {
+  if (typeof original === "boolean") return enabled
+  if (original === "on" || original === "off") return enabled ? "on" : "off"
+  return enabled ? "true" : "false"
+}
+
+/** Parses `route_targets` JSON text into structured fields for the settings form. */
+export function parseRouteTargetsText(raw: string): { ok: true; config: RouteTargetsConfig } | { ok: false; error: string } {
+  const trimmed = raw.trim()
+  const emptyConfig = (): RouteTargetsConfig => ({
+    region: "",
+    interval_secs: null,
+    targets: [],
+  })
+  if (!trimmed) return { ok: true, config: emptyConfig() }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    return { ok: false, error: "route_targets 不是合法 JSON" }
+  }
+
+  const readTargets = (list: unknown): RouteTargetEntry[] | null => {
+    if (!Array.isArray(list)) return null
+    const out: RouteTargetEntry[] = []
+    for (const item of list) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return null
+      const rec = item as Record<string, unknown>
+      if (!isRouteCarrier(rec.carrier) || !isRouteFamily(rec.family) || typeof rec.host !== "string") {
+        return null
+      }
+      const host = rec.host.trim()
+      if (host) out.push({ carrier: rec.carrier, family: rec.family, host })
+    }
+    return out
+  }
+
+  if (Array.isArray(parsed)) {
+    const targets = readTargets(parsed)
+    if (!targets) {
+      return { ok: false, error: "targets 每项必须包含 carrier (ct/cu/cm)、family (v4/v6) 和 host" }
+    }
+    return { ok: true, config: { region: "", interval_secs: null, targets } }
+  }
+
+  if (parsed && typeof parsed === "object") {
+    const obj = parsed as Record<string, unknown>
+    const region = typeof obj.region === "string" ? obj.region.trim() : ""
+    const interval =
+      typeof obj.interval_secs === "number" && Number.isFinite(obj.interval_secs) && obj.interval_secs > 0
+        ? Math.round(obj.interval_secs)
+        : null
+    const targets = obj.targets === undefined ? [] : readTargets(obj.targets)
+    if (!targets) {
+      return { ok: false, error: "targets 需为数组，每项包含 carrier (ct/cu/cm)、family (v4/v6) 和 host" }
+    }
+    return { ok: true, config: { region, interval_secs: interval, targets } }
+  }
+
+  return { ok: false, error: "route_targets 须为 JSON 对象或目标数组" }
+}
+
+/** Serializes structured route_targets form fields back to compact JSON (or "" when all empty). */
+export function serializeRouteTargetsConfig(config: RouteTargetsConfig): string {
+  const region = config.region.trim()
+  const interval =
+    config.interval_secs !== null && Number.isFinite(config.interval_secs) && config.interval_secs > 0
+      ? Math.round(config.interval_secs)
+      : null
+  const targets = config.targets
+    .map((t) => ({ carrier: t.carrier, family: t.family, host: t.host.trim() }))
+    .filter((t) => t.host.length > 0)
+
+  if (!region && interval === null && targets.length === 0) return ""
+  const payload: Record<string, unknown> = {}
+  if (region) payload.region = region
+  if (interval !== null) payload.interval_secs = interval
+  if (targets.length > 0) payload.targets = targets
+  return JSON.stringify(payload, null, 2)
+}
 
 /** Every group in use, in the order of the first node carrying it: the node order decides the group order. */
 export function groupsOf(nodes: Pick<Node, "group">[]): string[] {
@@ -468,7 +762,17 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     headers: init?.body ? { "content-type": "application/json", ...init?.headers } : init?.headers,
   })
   if (!res.ok) throw await failure(res)
-  return res.status === 204 ? (undefined as T) : json<T>(res)
+  if (res.status === 204) return undefined as T
+  if (res.status === 202) {
+    const text = (await res.text()).trim()
+    if (!text) return undefined as T
+    try {
+      return JSON.parse(text) as T
+    } catch {
+      return undefined as T
+    }
+  }
+  return json<T>(res)
 }
 
 /**

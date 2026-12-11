@@ -1,4 +1,4 @@
-import { useRef } from "react"
+import { useRef, useState } from "react"
 import { Upload } from "lucide-react"
 import { toast } from "sonner"
 
@@ -6,8 +6,21 @@ import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 
-import { Field, SwitchRow } from "@/components/common"
+import { Field, Segments, SwitchRow, TEXTAREA } from "@/components/common"
 import { ZoneInput } from "@/components/suggest"
+import {
+  CARRIER_LABELS,
+  DEFAULT_ROUTE_REGION,
+  encodeRoutePublicRetest,
+  isRoutePublicRetestEnabled,
+  parseRouteTargetsText,
+  ROUTE_CARRIERS,
+  ROUTE_FAMILIES,
+  serializeRouteTargetsConfig,
+  type RouteCarrier,
+  type RouteFamily,
+  type RouteTargetsConfig,
+} from "@/lib/api"
 import { browserOffset, browserZone, hubZoneName, utcOffset } from "@/lib/format"
 import { unresolvedOf, useSettings, zonesOf } from "@/lib/settings"
 
@@ -65,12 +78,76 @@ async function siteIcons(file: File) {
   }
 }
 
+const TARGET_SLOTS: { carrier: RouteCarrier; family: RouteFamily; label: string; placeholder: string }[] =
+  ROUTE_FAMILIES.flatMap((family) =>
+    ROUTE_CARRIERS.map((carrier) => ({
+      carrier,
+      family,
+      label: `${CARRIER_LABELS[carrier]} ${family.toUpperCase()}`,
+      placeholder: family === "v6" ? "IPv6 地址或域名（留空省略）" : "IPv4 地址或域名（留空省略）",
+    })),
+  )
+
 // `onSaved` refreshes what the header shows, the site name among it.
 export function SettingsTab({ onSaved }: { onSaved: () => void }) {
   const { s, set, save } = useSettings()
   const iconPicker = useRef<HTMLInputElement>(null)
+  const [targetsMode, setTargetsMode] = useState<"form" | "json">("form")
+  const [savingRoute, setSavingRoute] = useState(false)
   if (!s) return null
   const cdnOnly = s.origin_cdn_only === "on"
+  const routePublicRetest = isRoutePublicRetestEnabled(s.route_public_retest)
+  const rawRouteTargets =
+    typeof s.route_targets === "string"
+      ? s.route_targets
+      : s.route_targets
+        ? JSON.stringify(s.route_targets, null, 2)
+        : ""
+  const parsedTargets = parseRouteTargetsText(rawRouteTargets)
+  const targetsConfig: RouteTargetsConfig = parsedTargets.ok
+    ? parsedTargets.config
+    : { region: "", interval_secs: null, targets: [] }
+
+  const updateRouteTargetsConfig = (next: RouteTargetsConfig) => {
+    set("route_targets", serializeRouteTargetsConfig(next))
+  }
+
+  const targetHostOf = (carrier: RouteCarrier, family: RouteFamily) =>
+    targetsConfig.targets.find((t) => t.carrier === carrier && t.family === family)?.host ?? ""
+
+  const setTargetHost = (carrier: RouteCarrier, family: RouteFamily, host: string) => {
+    const others = targetsConfig.targets.filter(
+      (t) => !(t.carrier === carrier && t.family === family),
+    )
+    const trimmed = host.trim()
+    const nextTargets = trimmed
+      ? [...others, { carrier, family, host: trimmed }]
+      : others
+    updateRouteTargetsConfig({ ...targetsConfig, targets: nextTargets })
+  }
+
+  const saveRouteSettings = async () => {
+    const trimmedTargets = rawRouteTargets.trim()
+    if (trimmedTargets) {
+      const check = parseRouteTargetsText(trimmedTargets)
+      if (!check.ok) {
+        toast.error(check.error)
+        return
+      }
+    }
+    setSavingRoute(true)
+    try {
+      await save(
+        {
+          route_public_retest: encodeRoutePublicRetest(routePublicRetest, s.route_public_retest),
+          route_targets: trimmedTargets,
+        },
+        "回程检测设置已保存",
+      )
+    } finally {
+      setSavingRoute(false)
+    }
+  }
   // The offset dates follow now against this browser's: a hub on UTC by
   // accident starts "today" at the wrong hour without any other sign.
   const hubOffset = Number(s.timezone_offset ?? 0)
@@ -247,6 +324,118 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
           >
             保存站点设置
           </Button>
+        </div>
+      </Card>
+
+      <Card className="gap-4 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-medium">回程线路检测</h3>
+            <p className="mt-1 text-xs text-muted-foreground">
+              控制公开页访客重测权限，并可选覆盖默认的三网回程测试目标（默认：{DEFAULT_ROUTE_REGION}电信/联通/移动 v4、v6）。
+            </p>
+          </div>
+          <Segments
+            label="目标编辑模式"
+            value={targetsMode}
+            onPick={(mode) => {
+              if (mode === "form" && !parsedTargets.ok) {
+                toast.error(parsedTargets.error)
+                return
+              }
+              setTargetsMode(mode)
+            }}
+            options={[
+              { key: "form", label: "表单编辑" },
+              { key: "json", label: "JSON 原文" },
+            ]}
+          />
+        </div>
+
+        <SwitchRow
+          label="允许访客重测回程线路"
+          hint="开启后公开页访客可点击重测（同节点冷却 30 分钟）；默认关闭，仅登录管理员可重测（冷却 60 秒）"
+          checked={routePublicRetest}
+          onChange={(v) =>
+            set("route_public_retest", encodeRoutePublicRetest(v, s.route_public_retest))
+          }
+        />
+
+        {targetsMode === "form" && parsedTargets.ok ? (
+          <div className="space-y-4">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="目标地区名称" hint={`公开页展示在默认线路名称前，留空默认「${DEFAULT_ROUTE_REGION}」`}>
+                <Input
+                  maxLength={16}
+                  value={targetsConfig.region}
+                  onChange={(e) =>
+                    updateRouteTargetsConfig({ ...targetsConfig, region: e.target.value })
+                  }
+                  placeholder={DEFAULT_ROUTE_REGION}
+                />
+              </Field>
+              <Field label="自动检测间隔（秒）" hint="留空使用默认 43200 秒（12 小时）">
+                <Input
+                  type="number"
+                  min={60}
+                  value={targetsConfig.interval_secs ?? ""}
+                  onChange={(e) => {
+                    const n = Number(e.target.value)
+                    updateRouteTargetsConfig({
+                      ...targetsConfig,
+                      interval_secs:
+                        e.target.value.trim() && Number.isFinite(n) && n > 0 ? Math.round(n) : null,
+                    })
+                  }}
+                  placeholder="43200"
+                />
+              </Field>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-3">
+              {TARGET_SLOTS.map((slot) => (
+                <Field key={`${slot.carrier}:${slot.family}`} label={slot.label}>
+                  <Input
+                    value={targetHostOf(slot.carrier, slot.family)}
+                    onChange={(e) => setTargetHost(slot.carrier, slot.family, e.target.value)}
+                    placeholder={slot.placeholder}
+                    className="tnum font-mono text-xs"
+                  />
+                </Field>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <Field
+            label="自定义回程目标 JSON（route_targets）"
+            hint="留空保存即恢复默认福建三网 6 个目标。格式示例：{&quot;region&quot;:&quot;福建&quot;,&quot;interval_secs&quot;:43200,&quot;targets&quot;:[{&quot;carrier&quot;:&quot;ct&quot;,&quot;family&quot;:&quot;v4&quot;,&quot;host&quot;:&quot;...&quot;}]}"
+          >
+            <textarea
+              rows={8}
+              className={TEXTAREA}
+              value={rawRouteTargets}
+              onChange={(e) => set("route_targets", e.target.value)}
+              placeholder={`{\n  "region": "${DEFAULT_ROUTE_REGION}",\n  "interval_secs": 43200,\n  "targets": [\n    { "carrier": "ct", "family": "v4", "host": "" }\n  ]\n}`}
+            />
+            {!parsedTargets.ok && (
+              <p className="text-xs text-destructive">{parsedTargets.error}</p>
+            )}
+          </Field>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" disabled={savingRoute} onClick={() => void saveRouteSettings()}>
+            {savingRoute ? "保存中…" : "保存回程设置"}
+          </Button>
+          {rawRouteTargets.trim() !== "" && (
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={savingRoute}
+              onClick={() => set("route_targets", "")}
+            >
+              清空并恢复默认目标
+            </Button>
+          )}
         </div>
       </Card>
     </div>

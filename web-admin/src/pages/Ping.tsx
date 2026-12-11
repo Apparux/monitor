@@ -13,7 +13,20 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { ConfirmDialog, Field, OptionRow, Segments } from "@/components/common"
 import { DragHandle, useDragOrder } from "@/components/drag"
 import { GroupFilter, nameText, NodePicker, NodeSearch, ProbePicker, searchNodes, useGroupFilter } from "@/components/pickers"
-import { api, inGroup, type Node, type PingTask } from "@/lib/api"
+import { api, CARRIER_LABELS, inGroup, type Node, type PingTask, type RouteCarrier, type RouteFamily } from "@/lib/api"
+
+const CARRIER_OPTIONS: { key: "" | RouteCarrier; label: string }[] = [
+  { key: "", label: "无" },
+  { key: "ct", label: "电信" },
+  { key: "cu", label: "联通" },
+  { key: "cm", label: "移动" },
+]
+
+const FAMILY_OPTIONS: { key: "" | RouteFamily; label: string }[] = [
+  { key: "", label: "无" },
+  { key: "v4", label: "v4" },
+  { key: "v6", label: "v6" },
+]
 
 function PingForm({ task, nodes, onClose, onSaved }: {
   task: Partial<PingTask>
@@ -61,7 +74,14 @@ function PingForm({ task, nodes, onClose, onSaved }: {
     try {
       // `base` limits the save to what was ticked or unticked here; a node that
       // joined through auto_join while the dialog was open keeps its assignment.
-      const body = { ...form, nodes: ticked, interval, ...(task.id ? { base: base.current } : {}) }
+      const body = {
+        ...form,
+        carrier: form.carrier ?? null,
+        family: form.family ?? null,
+        nodes: ticked,
+        interval,
+        ...(task.id ? { base: base.current } : {}),
+      }
       await api("/ping-tasks", { method: "POST", body: JSON.stringify(body) })
       toast.success("已保存，正在下发")
       onClose()
@@ -94,6 +114,24 @@ function PingForm({ task, nodes, onClose, onSaved }: {
               </Field>
               <Field label="间隔（秒）" hint="5–3600">
                 <Input type="number" min="5" max="3600" value={every} onChange={(e) => setEvery(e.target.value)} />
+              </Field>
+            </section>
+            <section className="grid gap-4 sm:grid-cols-2">
+              <Field label="运营商" hint="用于公开页三网详情与回程线路对齐，留无则按名称推断">
+                <Segments
+                  label="运营商"
+                  options={CARRIER_OPTIONS}
+                  value={form.carrier ?? ""}
+                  onPick={(key) => setForm({ ...form, carrier: key || null })}
+                />
+              </Field>
+              <Field label="协议族" hint="区分 IPv4 / IPv6 行，留无则按名称是否含 V6 推断">
+                <Segments
+                  label="协议族"
+                  options={FAMILY_OPTIONS}
+                  value={form.family ?? ""}
+                  onPick={(key) => setForm({ ...form, family: key || null })}
+                />
               </Field>
             </section>
             <section className="space-y-3 border-t pt-5">
@@ -298,7 +336,7 @@ export function Ping({ nodes }: { nodes: Node[] }) {
           onPick={setView}
           options={[{ key: "task", label: "按监控" }, { key: "node", label: "按节点" }]}
         />
-        <Button onClick={() => setEditing({ name: "", target: "", interval: 60, nodes: nodes.map((n) => n.id), auto_join: true })}>
+        <Button onClick={() => setEditing({ name: "", target: "", interval: 60, nodes: nodes.map((n) => n.id), auto_join: true, carrier: null, family: null })}>
           <Plus /> 添加监控
         </Button>
       </div>
@@ -318,9 +356,19 @@ export function Ping({ nodes }: { nodes: Node[] }) {
             {drag.order.map((t) => (
               <TableRow key={t.id} {...drag.row(t.id)}>
                 <TableCell className="font-medium">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <DragHandle {...drag.handle(t.id)} name={t.name} />
-                    {t.name}
+                    <span>{t.name}</span>
+                    {t.carrier && (
+                      <Badge variant="secondary" className="h-4.5 px-1.5 text-[11px] font-normal">
+                        {CARRIER_LABELS[t.carrier]}
+                      </Badge>
+                    )}
+                    {t.family && (
+                      <Badge variant="outline" className="h-4.5 px-1.5 text-[11px] font-normal uppercase">
+                        {t.family}
+                      </Badge>
+                    )}
                   </div>
                 </TableCell>
                 <TableCell className="tnum text-sm">{t.target}</TableCell>

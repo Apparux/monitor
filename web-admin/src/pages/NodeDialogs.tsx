@@ -1,6 +1,8 @@
 import { useRef, useState } from "react"
+import { Plus, X } from "lucide-react"
 import { toast } from "sonner"
 
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
@@ -10,7 +12,18 @@ import { Switch } from "@/components/ui/switch"
 import { Field, OptionRow, Segments } from "@/components/common"
 import { nameText, NodePicker } from "@/components/pickers"
 import { SuggestInput, ZoneInput } from "@/components/suggest"
-import { api, changes, gbOf, type Node, trafficCorrection } from "@/lib/api"
+import {
+  api,
+  changes,
+  gbOf,
+  MAX_NODE_TAG_CHARS,
+  MAX_NODE_TAGS,
+  normalizeTags,
+  tagsOf,
+  trafficCorrection,
+  validateTags,
+  type Node,
+} from "@/lib/api"
 import { addMonths, clockSeconds, clockTime, cycleMonths, utcOffset } from "@/lib/format"
 import { unresolvedOf, useSettings, zonesOf } from "@/lib/settings"
 
@@ -107,6 +120,189 @@ export function GroupDialog({ nodes, onClose, onSaved }: { nodes: Node[]; onClos
             <Button type="button" variant="ghost" onClick={onClose}>取消</Button>
             <Button type="submit" disabled={saving || !ids.length} className="max-w-full gap-0">
               <span className="truncate">{group ? `设为「${group}」` : "移出分组"}</span>
+              {ids.length > 0 && <span className="tnum shrink-0">（{ids.length} 台）</span>}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function TagsInput({
+  value,
+  suggestions,
+  onChange,
+}: {
+  value: string[]
+  suggestions: string[]
+  onChange: (next: string[]) => void
+}) {
+  const [draft, setDraft] = useState("")
+
+  const addDraft = (raw: string) => {
+    const parts = raw
+      .split(/[,，;；\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    if (!parts.length) return
+    const next = normalizeTags([...value, ...parts])
+    const err = validateTags(next)
+    if (err) {
+      toast.error(err)
+      return
+    }
+    onChange(next)
+    setDraft("")
+  }
+
+  const removeAt = (index: number) => {
+    onChange(value.filter((_, i) => i !== index))
+  }
+
+  const unusedSuggestions = suggestions.filter((s) => !value.includes(s)).slice(0, 10)
+
+  return (
+    <div className="space-y-2">
+      {value.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {value.map((tag, index) => (
+            <Badge key={tag} variant="secondary" className="gap-1 pr-1 font-normal">
+              <span>{tag}</span>
+              <button
+                type="button"
+                aria-label={`移除标签 ${tag}`}
+                onClick={() => removeAt(index)}
+                className="rounded-sm p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <X className="size-3" />
+              </button>
+            </Badge>
+          ))}
+        </div>
+      )}
+      <div className="flex items-center gap-2">
+        <Input
+          value={draft}
+          maxLength={MAX_NODE_TAG_CHARS * 2}
+          disabled={value.length >= MAX_NODE_TAGS}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === "," || e.key === "，") {
+              e.preventDefault()
+              addDraft(draft)
+            } else if (e.key === "Backspace" && !draft && value.length > 0) {
+              removeAt(value.length - 1)
+            }
+          }}
+          placeholder={
+            value.length >= MAX_NODE_TAGS
+              ? `已达上限 ${MAX_NODE_TAGS} 个`
+              : "输入标签后回车添加，如 线路机"
+          }
+        />
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={!draft.trim() || value.length >= MAX_NODE_TAGS}
+          onClick={() => addDraft(draft)}
+        >
+          <Plus className="size-3.5" /> 添加
+        </Button>
+      </div>
+      {unusedSuggestions.length > 0 && value.length < MAX_NODE_TAGS && (
+        <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+          <span>常用：</span>
+          {unusedSuggestions.map((tag) => (
+            <button
+              key={tag}
+              type="button"
+              onClick={() => addDraft(tag)}
+              className="rounded-md border bg-muted/40 px-2 py-0.5 text-xs text-foreground/80 transition-colors hover:bg-muted hover:text-foreground"
+            >
+              + {tag}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+export function TagsDialog({
+  nodes,
+  onClose,
+  onSaved,
+}: {
+  nodes: Node[]
+  onClose: () => void
+  onSaved: () => void
+}) {
+  const [tags, setTags] = useState<string[]>([])
+  const [chosen, setChosen] = useState<Set<number>>(new Set())
+  const [saving, setSaving] = useState(false)
+  const ids = nodes.filter((n) => chosen.has(n.id)).map((n) => n.id)
+  const allSuggestions = tagsOf(nodes)
+  const pick = (list: Node[], on: boolean) =>
+    setChosen((old) => {
+      const next = new Set(old)
+      for (const n of list) {
+        if (on) next.add(n.id)
+        else next.delete(n.id)
+      }
+      return next
+    })
+
+  async function save() {
+    const cleaned = normalizeTags(tags)
+    const err = validateTags(cleaned)
+    if (err) return toast.error(err)
+    setSaving(true)
+    try {
+      await api("/nodes/batch", {
+        method: "PUT",
+        body: JSON.stringify({ ids, patch: { tags: cleaned } }),
+      })
+      toast.success(
+        cleaned.length
+          ? `已为 ${ids.length} 台节点设置 ${cleaned.length} 个标签`
+          : `已清空 ${ids.length} 台节点的标签`,
+      )
+      onClose()
+      onSaved()
+    } catch (e) {
+      toast.error((e as Error).message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent onOpenAutoFocus={(e) => e.preventDefault()} className="sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>批量设置标签</DialogTitle>
+          <DialogDescription className="leading-relaxed">
+            勾选节点，统一替换为下方标签；留空则清空所选节点的标签。每个标签最多 {MAX_NODE_TAG_CHARS} 字，最多 {MAX_NODE_TAGS} 个。
+          </DialogDescription>
+        </DialogHeader>
+        <form noValidate className="contents" onSubmit={(e) => { e.preventDefault(); void save() }}>
+          <div className="space-y-4">
+            <Field
+              label={`标签（${tags.length} / ${MAX_NODE_TAGS}）`}
+              hint="公开页卡片标题下方展示，按回车或逗号添加"
+            >
+              <TagsInput value={tags} suggestions={allSuggestions} onChange={setTags} />
+            </Field>
+            <NodePicker nodes={nodes} chosen={chosen} onPick={pick} />
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={onClose}>取消</Button>
+            <Button type="submit" disabled={saving || !ids.length} className="max-w-full gap-0">
+              <span className="truncate">
+                {tags.length ? `应用 ${tags.length} 个标签` : "清空标签"}
+              </span>
               {ids.length > 0 && <span className="tnum shrink-0">（{ids.length} 台）</span>}
             </Button>
           </DialogFooter>
@@ -216,6 +412,9 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
 }) {
   const [tab, setTab] = useState<NodeTab>("basic")
   const [form, setForm] = useState(node)
+  const initialTags = normalizeTags(node.tags ?? [])
+  const [tags, setTags] = useState<string[]>(() => initialTags)
+  const allSuggestions = tagsOf(nodes)
   // The GB everything on the traffic page is entered in, the provider's.
   const gb = gbOf(form.traffic_base)
   const [limitGb, setLimitGb] = useState(String(node.traffic_limit / gbOf(node.traffic_base) || ""))
@@ -264,6 +463,9 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
 
   async function save() {
     if (!form.name.trim()) return refuse("basic", "请填写节点名称")
+    const cleanedTags = normalizeTags(tags)
+    const tagsErr = validateTags(cleanedTags)
+    if (tagsErr) return refuse("basic", tagsErr)
     const resetOn = Number(resetDay)
     if (!Number.isInteger(resetOn) || resetOn < 1 || resetOn > 31) return refuse("traffic", "每月重置日要填 1–31 之间的整数")
     // The hub refuses a length out of range and stores a named one by name, so
@@ -290,6 +492,9 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
       ipv6_pin: (form.ipv6_pin ?? "").trim(),
       country_pin: (form.country_pin ?? "").trim().toUpperCase(),
     })
+    if (JSON.stringify(cleanedTags) !== JSON.stringify(initialTags)) {
+      patch.tags = cleanedTags
+    }
     const correction = trafficCorrection(pristine.current, traffic, gb)
     if ([patch.traffic_limit, ...Object.values(correction)].some((v) => v !== undefined && (!Number.isSafeInteger(v) || v < 0))) {
       return refuse("traffic", "流量必须是有效的非负数，且不能超出精确计数范围")
@@ -369,6 +574,12 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
                     <Input value={form.remark ?? ""} onChange={(e) => set("remark", e.target.value)} placeholder="仅管理员可见" />
                   </Field>
                 </div>
+                <Field
+                  label={`标签（${tags.length} / ${MAX_NODE_TAGS}）`}
+                  hint={`公开页可见，每个最多 ${MAX_NODE_TAG_CHARS} 字，最多 ${MAX_NODE_TAGS} 个`}
+                >
+                  <TagsInput value={tags} suggestions={allSuggestions} onChange={setTags} />
+                </Field>
                 <section className="space-y-3">
                   {/* The two addresses equal in width; on a phone each takes a row. */}
                   <div className="grid gap-4 sm:grid-cols-[1fr_1fr_6rem]">

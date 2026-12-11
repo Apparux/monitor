@@ -1339,8 +1339,15 @@ impl Db {
             )?;
             for r in &batch.results {
                 insert.execute(params![
-                    node, r.carrier, r.family, config.region, batch.tested_at,
-                    r.route, r.inferred, serde_json::to_string(&r.hops)?, r.error
+                    node,
+                    r.carrier,
+                    r.family,
+                    config.region,
+                    batch.tested_at,
+                    r.route,
+                    r.inferred,
+                    serde_json::to_string(&r.hops)?,
+                    r.error
                 ])?;
             }
         }
@@ -1364,7 +1371,9 @@ impl Db {
                 "v4" => &mut summary.v4,
                 _ => &mut summary.v6,
             };
-            family.get_or_insert_default().insert(r.get(4)?, PublicLeg { route: r.get(5)?, inferred: r.get(6)? });
+            family
+                .get_or_insert_default()
+                .insert(r.get(4)?, PublicLeg { route: r.get(5)?, inferred: r.get(6)? });
         }
         for summary in summaries.values_mut() {
             for family in [&mut summary.v4, &mut summary.v6] {
@@ -2420,9 +2429,10 @@ impl Db {
 
     pub fn ping_tasks(&self) -> Result<Vec<PingTask>> {
         let conn = self.conn();
-        let mut stmt =
-            conn.prepare("SELECT id, name, target, interval, auto_join, carrier, family
-                          FROM ping_task ORDER BY sort, id")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, target, interval, auto_join, carrier, family
+                          FROM ping_task ORDER BY sort, id",
+        )?;
         let tasks: Vec<PingTask> = stmt
             .query_map([], |r| {
                 Ok(PingTask {
@@ -2655,8 +2665,12 @@ impl Db {
              WHERE id IN (SELECT task_id FROM ping_node WHERE node_id=?1)",
         )?;
         let rows = stmt.query_map([node_id], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
         })?;
         let mut names = serde_json::Map::new();
         let mut meta = serde_json::Map::new();
@@ -3341,7 +3355,8 @@ mod tests {
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap();
-            for &c in cols.iter().filter(|c| !["id", "public", "notify", "traffic_base", "tags"].contains(*c)) {
+            for &c in cols.iter().filter(|c| !["id", "public", "notify", "traffic_base", "tags"].contains(*c))
+            {
                 let sql = format!("UPDATE node SET {c} = ?1 WHERE id = ?2");
                 if numeric.iter().any(|x| x == c) {
                     conn.execute(&sql, rusqlite::params![at(c), id]).unwrap();

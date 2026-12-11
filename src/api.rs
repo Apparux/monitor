@@ -377,9 +377,9 @@ fn node_view<'a>(
     let exits = [node.ip.as_str(), node.ip_other.as_str()];
     let detected = addresses(exits, held, ("", ""));
     let has_public = |v6, pin| {
-        std::iter::once(pin).chain(detected.iter().map(|(address, _)| *address)).any(|text| {
-            text.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6() == v6 && agent_ws::public(ip))
-        })
+        std::iter::once(pin)
+            .chain(detected.iter().map(|(address, _)| *address))
+            .any(|text| text.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6() == v6 && agent_ws::public(ip)))
     };
     // What each family shows with its own pin cleared and the other's kept,
     // for the edit form to offer as the fallback.
@@ -393,7 +393,8 @@ fn node_view<'a>(
     };
     NodeView {
         addresses: full.then(|| {
-            addresses(exits, held, (pin4, pin6)).into_iter()
+            addresses(exits, held, (pin4, pin6))
+                .into_iter()
                 .map(|(address, source)| Address { address, source })
                 .collect()
         }),
@@ -507,7 +508,9 @@ fn with_visible_nodes<T>(
             let mut view = node_view(n, agent, traffic.get(&n.id).unwrap_or(&none), full, now, &hub);
             view.route = routes.remove(&n.id).map(|mut summary| {
                 summary.pending = agent.is_some_and(|a| a.route.pending());
-                summary.can_retest = retest && agent.is_some_and(|a| !a.tx.is_closed()) && !summary.pending
+                summary.can_retest = retest
+                    && agent.is_some_and(|a| !a.tx.is_closed())
+                    && !summary.pending
                     && route::can_run(n.route_requested_at, now.timestamp(), full);
                 summary
             });
@@ -1130,7 +1133,8 @@ fn patch_error(node: &mut NodePatch) -> Option<&'static str> {
 }
 
 fn tags_error(tags: &[String]) -> Option<&'static str> {
-    (tags.len() > 8 || tags.iter().any(|tag| tag.chars().count() > 16)).then_some("标签最多 8 个，每个最多 16 个字")
+    (tags.len() > 8 || tags.iter().any(|tag| tag.chars().count() > 16))
+        .then_some("标签最多 8 个，每个最多 16 个字")
 }
 
 /// Checks the reset time and the billing zone, trimmed, or names the one that
@@ -1623,8 +1627,8 @@ pub async fn route_detail(_: Admin, State(app): State<Shared>, Path(id): Path<i6
         Ok(None) => return no_such_node(),
         Err(e) => return fail(e),
     }
-    let pending = app.agents.read().unwrap_or_else(|e| e.into_inner()).get(&id)
-        .is_some_and(|a| a.route.pending());
+    let pending =
+        app.agents.read().unwrap_or_else(|e| e.into_inner()).get(&id).is_some_and(|a| a.route.pending());
     match app.db.route_detail(id, pending) {
         Ok(detail) => Json(detail).into_response(),
         Err(e) => fail(e),
@@ -3225,8 +3229,14 @@ mod tests {
         };
         let now = Utc::now().timestamp();
         app.db.create_session(&sha256("operator"), now + 3600).unwrap();
-        assert_eq!(request(Method::GET, &route_path, false).await.unwrap().status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(request(Method::POST, &admin_path, false).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            request(Method::GET, &route_path, false).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            request(Method::POST, &admin_path, false).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
         assert_eq!(request(Method::POST, &admin_path, true).await.unwrap().status(), StatusCode::CONFLICT);
         assert_eq!(request(Method::POST, &public_path, false).await.unwrap().status(), StatusCode::FORBIDDEN);
         assert!(visible_nodes(&app, false).unwrap()[0]["route"].is_null());
@@ -3240,13 +3250,17 @@ mod tests {
         };
         app.db.update_node(id, &patch).unwrap();
         let config = app.db.route_config().unwrap();
-        let results: Vec<_> = config.targets.iter().map(|t| {
-            let v4 = t.family == "v4";
-            json!({
-                "carrier": t.carrier, "family": t.family, "route": v4.then_some("9929"), "inferred": v4,
-                "hops": if v4 { vec!["218.105.5.9"] } else { vec![] }, "error": (!v4).then_some("no_ipv6")
+        let results: Vec<_> = config
+            .targets
+            .iter()
+            .map(|t| {
+                let v4 = t.family == "v4";
+                json!({
+                    "carrier": t.carrier, "family": t.family, "route": v4.then_some("9929"), "inferred": v4,
+                    "hops": if v4 { vec!["218.105.5.9"] } else { vec![] }, "error": (!v4).then_some("no_ipv6")
+                })
             })
-        }).collect();
+            .collect();
         let batch = route::Batch::parse(&json!({"tested_at":now,"results":results}).to_string()).unwrap();
         app.db.save_routes(id, &config, &batch).unwrap();
         app.db.set("route_public_retest", "true").unwrap();
@@ -3274,10 +3288,16 @@ mod tests {
         assert_eq!(request(Method::POST, &public_path, false).await.unwrap().status(), StatusCode::ACCEPTED);
         assert!(rx.try_recv().is_ok());
         assert_eq!(visible_nodes(&app, false).unwrap()[0]["route"]["pending"], true);
-        assert_eq!(request(Method::POST, &admin_path, true).await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            request(Method::POST, &admin_path, true).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
         let _reconnected = connect(&app, id, Value::Null);
         app.db.mark_route_request(id, now - 61).unwrap();
-        assert_eq!(request(Method::POST, &public_path, false).await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            request(Method::POST, &public_path, false).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
         assert_eq!(request(Method::POST, &admin_path, true).await.unwrap().status(), StatusCode::ACCEPTED);
         assert!(!route::can_run(now - 1_799, now, false));
         assert!(route::can_run(now - 1_800, now, false));
@@ -3328,7 +3348,10 @@ mod tests {
         let mut config = settings["route_targets"].clone();
         config["region"] = json!("厦门");
         config["targets"][0]["host"] = json!("ct.example.org");
-        assert_eq!(save(json!({"route_targets":config,"route_public_retest":true})).await.status(), StatusCode::OK);
+        assert_eq!(
+            save(json!({"route_targets":config,"route_public_retest":true})).await.status(),
+            StatusCode::OK
+        );
         let saved = app.db.route_config().unwrap();
         assert_eq!(saved.region, "厦门");
         let frame: Value = serde_json::from_str(&saved.frame()).unwrap();
@@ -3336,7 +3359,10 @@ mod tests {
         assert_eq!(frame["params"]["interval_secs"], 43_200);
         assert_eq!(frame["params"]["targets"], config["targets"]);
         config["targets"][0] = config["targets"][1].clone();
-        assert_eq!(save(json!({"route_targets":config,"route_public_retest":false})).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            save(json!({"route_targets":config,"route_public_retest":false})).await.status(),
+            StatusCode::BAD_REQUEST
+        );
         assert!(app.db.public_retest());
         assert_eq!(save(json!({"route_targets":null})).await.status(), StatusCode::OK);
         assert_eq!(app.db.route_config().unwrap(), RouteConfig::default());

@@ -652,19 +652,15 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
                 resend = rx.recv() => match resend {
                     Some(()) => {
                         let config = blocking(|| app.db.route_config())?;
-                        if session.route_config.as_ref() != Some(&config) {
+                        if session.route_config.as_ref() != Some(&config) || take_route_run(&app, node_id, tag) {
                             socket.send(Message::Text(config.frame().into())).await?;
                             session.route_generation += 1;
                             let barrier = session.route_generation.to_be_bytes().to_vec();
-                            // Results already in flight belong to the old goals. A matching pong
-                            // establishes that the peer consumed route.targets on this ordered stream.
+                            // Reissuing even identical targets cancels the previous batch. Results it sent
+                            // before the reset precede this pong and cannot complete the requested run.
                             socket.send(Message::Ping(barrier.clone().into())).await?;
                             session.route_barrier = Some(barrier);
                             session.route_config = Some(config);
-                        }
-                        if session.route_barrier.is_none() && take_route_run(&app, node_id, tag) {
-                            session.last_route = None;
-                            socket.send(Message::Text(ROUTE_RUN.into())).await?;
                         }
                         send_tasks(&app, node_id, &mut socket, &mut tasks_failing).await?;
                     }
@@ -1387,6 +1383,10 @@ mod tests {
         assert_eq!(detail["results"].as_array().unwrap().len(), 6);
         assert!(detail.to_string().contains("59.43.1.9"));
         assert_eq!(detail["region"], "福建");
+        session.route_barrier = Some(vec![1]);
+        send_route(&mut session, 2, 200, &valid).unwrap();
+        assert_eq!(app.db.route_detail(id, false).unwrap(), detail);
+        session.route_barrier = None;
         let mut invalid = valid.clone();
         invalid[1] = invalid[0].clone();
         assert!(send_route(&mut session, 2, 200, &invalid).is_err());

@@ -16,7 +16,7 @@ pub const DEFAULT_REGION: &str = "福建";
 // The nationwide Unicom IPv6 resolver can terminate in another province.
 // https://blog.iks.moe/posts/google-cloud-asia-east1-network-2026/#9
 // https://blog.iks.moe/posts/akamai-connected-cloud-linode-jp-tyo-3-nanode-2026/#13
-// https://whois.ipip.net/AS4837/2408:8000:da01::/48
+// https://stat.ripe.net/data/network-info/data.json?resource=2408:8000:da01:1::b
 const FUJIAN: [(&str, &str, &str); 6] = [
     ("ct", "v4", "218.85.152.99"),
     ("cu", "v4", "218.104.128.106"),
@@ -96,10 +96,14 @@ impl Config {
             }
             let host = t.host.strip_suffix('.').unwrap_or(&t.host);
             ensure!(
-                host.len() <= 253 && host.split('.').all(|s| {
-                    !s.is_empty() && s.len() <= 63 && !s.starts_with('-') && !s.ends_with('-')
-                        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                }),
+                host.len() <= 253
+                    && host.split('.').all(|s| {
+                        !s.is_empty()
+                            && s.len() <= 63
+                            && !s.starts_with('-')
+                            && !s.ends_with('-')
+                            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    }),
                 "目标须为 IP 或域名"
             );
         }
@@ -145,9 +149,10 @@ impl Batch {
             }
             ensure!(r.error.as_ref().is_none_or(|e| e.len() <= 128), "route error too long");
             ensure!(
-                r.hops.len() <= 30 && r.hops.iter().all(|h| {
-                    h == "*" || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6() == (r.family == "v6"))
-                }),
+                r.hops.len() <= 30
+                    && r.hops.iter().all(|h| {
+                        h == "*" || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6() == (r.family == "v6"))
+                    }),
                 "invalid route hops"
             );
         }

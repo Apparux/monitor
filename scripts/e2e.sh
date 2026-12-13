@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs one hub binary against one agent binary on loopback: a node is created
 # through the panel API, the agent reports into it, and both views of the node
-# are checked. Needs curl and jq.
+# are checked. Needs curl and jq; ROUTE_E2E=1 also uses strings.
 #   scripts/e2e.sh <monitor-hub> <monitor-agent>
 # CI pairs each repository's build with the other's latest release, the
 # combination every upgrade of either side meets first. Agent CI runs this file
@@ -76,6 +76,15 @@ ID=$(curl -fsS -H "Cookie: $COOKIE" "$URL/api/nodes" | jq -r '.nodes[0].id // em
 TOKEN=$(curl -fsS -H "Cookie: $COOKIE" "$URL/api/nodes/$ID/token" | jq -r '.token // empty')
 [ -n "$TOKEN" ] || fail "the panel shows no token for the new node"
 
+if [ "${ROUTE_E2E:-0}" != 0 ]; then
+	TARGETS=$(jq -nc '{route_targets:{interval_secs:2,targets:[("v4","v6") as $f | ("ct","cu","cm") as $c |
+		{carrier:$c,family:$f,host:(if $f == "v4" then "127.0.0.1" else "::1" end)}]}}')
+	set_targets() {
+		curl -fsS -X PUT -H "Cookie: $COOKIE" -H 'content-type: application/json' -d "$1" "$URL/api/settings" >/dev/null
+	}
+	set_targets "$TARGETS"
+fi
+
 "$AGENT" --server "$URL" --token "$TOKEN" --interval 1 >"$DIR/agent.log" 2>&1 &
 AGENT_PID=$!
 wait_for "the node to report" reported
@@ -119,6 +128,81 @@ BAD=$(echo "$PUBLIC" | jq -c '.nodes[0] | {os, arch, cpu_cores, mem_total, agent
 # agent no longer sends that the views above do not carry, such as boot_id.
 if grep -q 'reports without' "$DIR/hub.log"; then
 	fail "the hub finds fields missing from the agent's reports"
+fi
+
+if [ "${ROUTE_E2E:-0}" = old-hub ] || [ "${ROUTE_E2E:-0}" = old-agent ]; then
+	detail() {
+		curl -fsS -H "Cookie: $COOKIE" "$URL/api/nodes/$ID/route"
+	}
+	loopback() {
+		detail | jq -e --arg region "$1" '.region == $region and (.results | length == 6)
+			and all(.results[]; .error == null and .hops == [if .family == "v4" then "127.0.0.1" else "::1" end])'
+	}
+	wait_for "initial mixed-version batch" loopback '福建'
+	BEFORE=$(detail | jq -er '.tested_at')
+	ACCEPTED=$(curl -fsS -X POST -H "Cookie: $COOKIE" "$URL/api/nodes/$ID/route-test")
+	if [ "$ROUTE_E2E" = old-hub ]; then
+		legacy_done() {
+			detail | jq -e '(.pending | not) and (.results | length == 6)'
+		}
+		wait_for "empty-params route.run" legacy_done
+		set_targets "$(echo "$TARGETS" | jq '.route_targets.region="mapped" | .route_targets.targets[3].host="::ffff:127.0.0.1"')"
+		wait_for "agent to reject IPv4-mapped target" grep -q 'route target address family mismatch' "$DIR/agent.log"
+		# The old hub sends an empty run after Pong. Wait past two automatic intervals too.
+		sleep 5
+		detail | jq -e '.region == "mapped" and .tested_at == null and .results == []' >/dev/null || fail "old batch survived a rejected configuration"
+		reported >/dev/null || fail "metrics stopped with rejected route configuration"
+		set_targets "$(echo "$TARGETS" | jq '.route_targets.region="restored"')"
+		wait_for "valid targets after rejection" loopback restored
+	fi
+	if [ "$ROUTE_E2E" = old-agent ]; then
+		RUN=$(echo "$ACCEPTED" | jq -er '.request_id')
+		untagged() {
+			detail | jq -e --arg id "$RUN" --argjson before "$BEFORE" '.tested_at > $before and (.results | length == 6)
+				and .pending and .pending_request_id == $id and .completed_request_id == null'
+		}
+		wait_for "untagged results without false completion" untagged
+	fi
+fi
+
+if [ "${ROUTE_E2E:-0}" = 1 ]; then
+	completed() {
+		curl -fsS -H "Cookie: $COOKIE" "$URL/api/nodes/$ID/route" | jq -e --arg id "$RUN" '
+			(.pending | not) and .completed_request_id == $id and (.results | length == 6)
+			and all(.results[]; .error == null and .hops == [if .family == "v4" then "127.0.0.1" else "::1" end])'
+	}
+	RUN=$(curl -fsS -X POST -H "Cookie: $COOKIE" "$URL/api/nodes/$ID/route-test" | jq -er '.request_id')
+	wait_for "six dual-stack results for the requested batch" completed
+	curl -fsS "$URL/api/nodes" | jq -e --arg id "$RUN" '.nodes[0].route |
+		.completed_request_id == $id and (.pending | not) and (.v4.ct.route == "unknown") and (.v6.cm.route == "unknown")
+		and ([.. | objects | has("hops") or has("error") or has("host")] | any | not)' >/dev/null || fail "public route snapshot"
+	STATUS=$(curl -sS -X POST -H "Cookie: $COOKIE" -o /dev/null -w '%{http_code}' "$URL/api/nodes/$ID/route-test")
+	[ "$STATUS" = 429 ] || fail "duplicate request returned $STATUS"
+	set_targets "$(echo "$TARGETS" | jq '.route_targets.region = "B"')"
+	set_targets "$TARGETS"
+	refreshed() {
+		curl -fsS -H "Cookie: $COOKIE" "$URL/api/nodes/$ID/route" | jq -e '
+			.region == "福建" and .completed_request_id == null and (.results | length == 6)
+			and all(.results[]; .error == null)'
+	}
+	wait_for "a fresh automatic batch after switching targets twice" refreshed
+
+	# A new, untagged session reads the configuration but never sends a Pong.
+	# The route fence must expire independently of the 120 s session watchdog.
+	kill "$AGENT_PID"
+	wait "$AGENT_PID" 2>/dev/null || true
+	curl -NfsS --http1.1 --max-time 18 -H "Authorization: Bearer $TOKEN" \
+		-H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
+		-H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "$URL/api/agent/ws" >"$DIR/frames" &
+	AGENT_PID=$!
+	frame_contains() {
+		strings "$DIR/frames" | grep -Fq "$1"
+	}
+	wait_for "the new session's configuration" frame_contains 'route.targets'
+	set_targets "$(echo "$TARGETS" | jq '.route_targets.targets[0].host = "127.0.0.2"')"
+	wait "$AGENT_PID" || fail "the route fence did not close the unresponsive session"
+	AGENT_PID=
+	frame_contains '127.0.0.2' || fail "the replacement configuration was not sent"
 fi
 
 echo "e2e: $("$HUB" --help | head -1) with agent $(echo "$PUBLIC" | jq -r '.nodes[0].agent_version'): ok"

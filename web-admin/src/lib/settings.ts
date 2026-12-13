@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react"
 import { toast } from "sonner"
 
-import { api } from "@/lib/api"
+import { api, type RouteOverrides } from "@/lib/api"
 
-export type Settings = Record<string, string | boolean | number | string[]>
+export type Settings = Record<string, string | boolean | number | string[] | RouteOverrides | null>
 
 /** The zones the hub's tzdata lists, which its time-zone boxes offer. */
 export const zonesOf = (s: Settings | null): string[] => (Array.isArray(s?.timezones) ? s.timezones : [])
@@ -22,14 +22,13 @@ export function useSettings(quiet = false) {
     s,
     set: (k: string, v: string | boolean) => setS((old) => ({ ...(old ?? {}), [k]: v })),
     // Resolves to whether the hub took the patch; a failure is already toasted.
-    save: async (patch: Record<string, string | boolean>, done = "已保存") => {
+    save: async (patch: Record<string, string | boolean | RouteOverrides | null>, done = "已保存") => {
       try {
         await api("/settings", { method: "PUT", body: JSON.stringify(patch) })
       } catch (e) {
         toast.error((e as Error).message)
         return false
       }
-      toast.success(done)
       // Only the saved keys, the `*_set` flags and what the hub derives from
       // them (the address it recognizes, the offset dates follow) are taken: a
       // credential comes back as a flag, so the typed value must not linger,
@@ -40,11 +39,28 @@ export function useSettings(quiet = false) {
         setS((old) => {
           const next = { ...old }
           for (const key of [...Object.keys(patch), "your_address", "timezone_offset"]) next[key] = fresh[key]
+          if ("route_targets" in patch) {
+            for (const key of ["route_target_overrides", "route_config_error"]) {
+              delete next[key]
+              if (key in fresh) next[key] = fresh[key]
+            }
+          }
           for (const [key, value] of Object.entries(fresh)) if (key.endsWith("_set")) next[key] = value
           return next
         })
+        toast.success(done)
       } catch (e) {
-        toast.error((e as Error).message)
+        if ("route_public_retest" in patch) {
+          setS((old) => {
+            const next: Settings = { ...old, route_public_retest: patch.route_public_retest }
+            if ("route_targets" in patch) {
+              next.route_target_overrides = patch.route_targets
+              delete next.route_config_error
+            }
+            return next
+          })
+        }
+        toast.warning(`${done}，但未能刷新设置：${(e as Error).message}`)
       }
       return true
     },

@@ -1,6 +1,12 @@
 name: ci
 
 on:
+  workflow_dispatch:
+    inputs:
+      agent_sha:
+        description: "Exact Apparux/agent commit to verify"
+        required: true
+        type: string
   push:
     branches: [main]
     # Prose changes nothing a compiler or linter can check.
@@ -21,6 +27,17 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      - name: Pin the route agent for this run
+        id: pair
+        env:
+          REV: ${{ inputs.agent_sha || vars.ROUTE_AGENT_REV }}
+        run: |
+          if [[ -z "$REV" ]]; then
+            REV=$(git ls-remote https://github.com/Apparux/agent.git HEAD | cut -f1)
+          fi
+          [[ "$REV" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$REV" >> "$GITHUB_OUTPUT"
+          echo "monitor $GITHUB_SHA / agent $REV" >> "$GITHUB_STEP_SUMMARY"
 
       # The default theme arrives as a published archive, verified against the
       # hash in web-theme.pin. Run here rather than left to build.rs so the
@@ -35,7 +52,10 @@ jobs:
           cache-dependency-path: web-admin/package-lock.json
 
       # rust-embed requires the panel's dist/ to exist before cargo runs.
-      - run: npm ci && npm run lint && npm test && npm run build
+      - run: |
+          npm ci && npm run lint && npm test && npm run build
+          npx playwright install --with-deps chromium
+          npm run test:browser
         working-directory: web-admin
 
       - uses: dtolnay/rust-toolchain@stable
@@ -57,3 +77,19 @@ jobs:
           curl -fsSL -o agent https://github.com/monitor-probe/agent/releases/latest/download/monitor-agent-x86_64-unknown-linux-musl
           chmod +x agent
       - run: scripts/e2e.sh target/debug/monitor-hub ./agent
+
+      - uses: actions/checkout@v7
+        with:
+          repository: Apparux/agent
+          ref: ${{ steps.pair.outputs.sha }}
+          path: fork-agent
+      - run: cargo build --locked --manifest-path fork-agent/Cargo.toml
+      - run: ROUTE_E2E=1 scripts/e2e.sh target/debug/monitor-hub fork-agent/target/debug/monitor-agent
+
+      - uses: actions/checkout@v7
+        with:
+          repository: Apparux/agent
+          ref: a9b8047f78bd1ff38728a7506de8f063c95e32f4
+          path: legacy-agent
+      - run: cargo build --locked --manifest-path legacy-agent/Cargo.toml
+      - run: ROUTE_E2E=old-agent scripts/e2e.sh target/debug/monitor-hub legacy-agent/target/debug/monitor-agent

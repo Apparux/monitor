@@ -3,7 +3,7 @@
 //! The history charts, whose scans are not, read through a second connection.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use anyhow::{Context, Result};
@@ -51,11 +51,30 @@ pub struct Db {
     // `api::HISTORY_SLOTS` deep; a pool if that wait becomes visible.
     reader: Option<Mutex<Connection>>,
     conn: Mutex<Connection>,
+    /// Sampled at session admission and checked at write time, both under `conn`.
+    restore_epoch: AtomicU64,
+    /// Only accessed with the writer held. No new reservation for a node can
+    /// commit until its previous undo has retired, even within the same second.
+    route_undos: Mutex<HashMap<i64, RouteUndo>>,
     /// Set when the reports' batch was rolled back; see [`Db::batch_lost`].
     lost: AtomicBool,
     /// Commits of the reports' batch failing one after another; see
     /// [`Db::settle`].
     failing: Recurring,
+}
+
+struct RouteUndo {
+    reserved: i64,
+    previous: i64,
+}
+
+impl RouteUndo {
+    fn apply(&self, conn: &Connection, node: i64) -> rusqlite::Result<usize> {
+        conn.execute(
+            "UPDATE node SET route_requested_at=?2 WHERE id=?1 AND route_requested_at=?3",
+            params![node, self.previous, self.reserved],
+        )
+    }
 }
 
 const SCHEMA: &str = r#"
@@ -190,7 +209,8 @@ CREATE TABLE IF NOT EXISTS ping_task (
   interval INTEGER NOT NULL DEFAULT 60,
   auto_join INTEGER NOT NULL DEFAULT 0,
   sort     INTEGER NOT NULL DEFAULT 0,
-  carrier TEXT, family TEXT
+  carrier TEXT, family TEXT,
+  measurement_id INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS ping_node (
@@ -264,12 +284,13 @@ CREATE TABLE IF NOT EXISTS session (
 /// cannot: `open` runs `SCHEMA` before migrating, and on an older file the
 /// column is not there yet. `an_upgraded_release_matches_a_fresh_database`
 /// holds every migration to these rules, starting from v1.0.0's schema.
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 18;
 
 const ROUTE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS node_route (
     node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
     carrier TEXT NOT NULL, family TEXT NOT NULL, region TEXT NOT NULL, tested_at INTEGER NOT NULL,
     route TEXT, inferred INTEGER NOT NULL, hops TEXT NOT NULL, error TEXT,
+    completed_request_id TEXT,
     PRIMARY KEY (node_id, family, carrier)
 ) WITHOUT ROWID";
 
@@ -530,6 +551,31 @@ fn migrate(conn: &Connection, from: i64) -> Result<()> {
     }
     if from < 16 {
         migrate_to_16(&tx)?;
+    }
+    if from < 17 {
+        add_column(&tx, "node_route", "completed_request_id TEXT")?;
+    }
+    if from < 18 {
+        add_column(&tx, "ping_task", "measurement_id INTEGER")?;
+    }
+    let invalid_measurements: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ping_task GROUP BY COALESCE(measurement_id,id)
+         HAVING COUNT(*) > 1 OR typeof(COALESCE(measurement_id,id)) <> 'integer'
+            OR COALESCE(measurement_id,id) <= 0)",
+        [],
+        |r| r.get(0),
+    )?;
+    if invalid_measurements {
+        refuse!("Ping 测量编号必须为正整数且不能重复");
+    }
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ping_measurement ON ping_task(COALESCE(measurement_id,id))",
+    )?;
+    // Record the floor before a deletion can hide the highest issued id, including
+    // a measurement id allocated when a probe changed family.
+    for table in ID_TABLES {
+        let highest = issued(&tx, table)?;
+        put_setting(&tx, &format!("{table}_id_issued"), &highest.to_string())?;
     }
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()?;
@@ -916,6 +962,13 @@ const LATE: i64 = 3_600 + 60;
 /// tier. Internal: the settings routes neither return nor accept it.
 pub(crate) const ROLLED: &str = "history_rolled";
 
+pub struct PingHistory {
+    pub ping: Vec<serde_json::Value>,
+    pub loss: serde_json::Value,
+    pub probes: serde_json::Value,
+    pub probe_meta: serde_json::Value,
+}
+
 /// One chart window as the database answers it.
 #[derive(Clone, Copy, Debug)]
 pub struct Span {
@@ -1149,11 +1202,10 @@ impl Db {
 
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         migrate(&conn, if fresh { SCHEMA_VERSION } else { version })?;
-        // A file from a release that kept no high marks gets them now, from its
-        // rows. Otherwise deleting the newest node or probe before the next one
-        // is created would lose its id, and `next_id` would issue it again.
-        for table in ID_TABLES {
-            put_setting(&conn, &format!("{table}_id_issued"), &issued(&conn, table)?.to_string())?;
+        if let Err(e) = reconcile_route_config(&conn) {
+            warn!("invalid route configuration; monitoring remains available: {e:#}");
+            conn.execute("DELETE FROM node_route", [])?;
+            conn.execute("DELETE FROM setting WHERE key IN ('route_basis','route_generation')", [])?;
         }
         let reader = match main_file(&conn) {
             file if file.is_empty() => None,
@@ -1162,6 +1214,8 @@ impl Db {
         Ok(Self {
             reader,
             conn: Mutex::new(conn),
+            restore_epoch: AtomicU64::new(0),
+            route_undos: Mutex::new(HashMap::new()),
             lost: AtomicBool::new(false),
             failing: Recurring::new("committing the reports' writes"),
         })
@@ -1174,6 +1228,16 @@ impl Db {
         let conn = lock(&self.conn);
         self.settle(&conn);
         conn
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.restore_epoch.load(Ordering::Relaxed)
+    }
+
+    // Compare under the same writer lock that covers restore_from, not before waiting for it.
+    fn session_conn(&self, epoch: u64) -> Option<MutexGuard<'_, Connection>> {
+        let conn = self.conn();
+        (self.epoch() == epoch).then_some(conn)
     }
 
     /// The writer for what agents' reports write: the traffic booking, the
@@ -1195,13 +1259,16 @@ impl Db {
     /// first statement reads holds only that snapshot, and a write from another
     /// process meanwhile -- `--reset-password` against a running hub -- would
     /// fail every write in the batch until its commit.
-    fn batched(&self) -> Result<Batch<'_>> {
+    fn batched(&self, epoch: u64) -> Result<Option<Batch<'_>>> {
         let conn = lock(&self.conn);
+        if self.epoch() != epoch {
+            return Ok(None);
+        }
         // Also true after a batch was rolled back: the next write opens a new one.
         if conn.is_autocommit() {
             conn.execute_batch("BEGIN IMMEDIATE")?;
         }
-        Ok(Batch { conn, lost: &self.lost })
+        Ok(Some(Batch { conn, lost: &self.lost }))
     }
 
     /// The writer with the reports' batch left open, for reads on the reports'
@@ -1212,7 +1279,8 @@ impl Db {
 
     /// Commits the reports' open batch, if any; see [`Db::batched`].
     pub fn commit_batch(&self) {
-        self.settle(&lock(&self.conn));
+        let conn = self.conn();
+        lock(&self.route_undos).retain(|node, undo| undo.apply(&conn, *node).is_err());
     }
 
     /// Commits the open batch, if any. One that fails to commit is rolled back
@@ -1303,14 +1371,35 @@ impl Db {
         read_route_config(&self.conn())
     }
 
-    pub fn set_route_config(&self, config: &RouteConfig) -> Result<()> {
+    pub fn set_route_settings(
+        &self,
+        targets: Option<(&RouteConfig, &serde_json::Value)>,
+        public: Option<bool>,
+    ) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let old = read_route_config(&tx)?;
-        if old.region != config.region || old.targets.iter().any(|t| !config.targets.contains(t)) {
-            tx.execute("DELETE FROM node_route", [])?;
+        if let Some(enabled) = public {
+            put_setting(&tx, "route_public_retest", &enabled.to_string())?;
         }
-        put_setting(&tx, "route_targets", &serde_json::to_string(config)?)?;
+        if let Some((config, raw)) = targets {
+            match raw.is_null() || raw.as_str().is_some_and(|s| s.trim().is_empty()) {
+                true => {
+                    tx.execute(
+                        "DELETE FROM setting WHERE key IN ('route_targets','route_target_overrides')",
+                        [],
+                    )?;
+                }
+                false => {
+                    put_setting(
+                        &tx,
+                        "route_target_overrides",
+                        &raw.as_str().map_or_else(|| raw.to_string(), str::to_owned),
+                    )?;
+                    put_setting(&tx, "route_targets", &serde_json::to_string(config)?)?;
+                }
+            }
+            update_route_basis(&tx, config)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1319,23 +1408,64 @@ impl Db {
         self.get("route_public_retest").as_deref() == Some("true")
     }
 
-    pub fn mark_route_request(&self, node: i64, at: i64) -> Result<()> {
-        self.conn().execute("UPDATE node SET route_requested_at=?2 WHERE id=?1", params![node, at])?;
-        Ok(())
+    pub fn mark_route_request(
+        &self,
+        node: i64,
+        previous: i64,
+        at: i64,
+        admin: bool,
+        enqueue: impl FnOnce() -> bool,
+    ) -> Result<route::Admission> {
+        let mut conn = self.conn();
+        if let std::collections::hash_map::Entry::Occupied(undo) = lock(&self.route_undos).entry(node) {
+            undo.get().apply(&conn, node)?;
+            undo.remove();
+        }
+        let tx = conn.transaction()?;
+        route_generation(&tx)?;
+        let changed = tx.execute(
+            "UPDATE node SET route_requested_at=?3 WHERE id=?1 AND route_requested_at=?2
+             AND (?4 OR (public=1 AND (SELECT value FROM setting WHERE key='route_public_retest')='true'))",
+            params![node, previous, at, admin],
+        )?;
+        if changed == 0 {
+            return Ok(route::Admission::Busy);
+        }
+        // Keep the writer until publication. A failed COMMIT must never wake a session;
+        // a session replaced during the commit must not consume the reservation.
+        tx.commit()?;
+        if !enqueue() {
+            let undo = RouteUndo { reserved: at, previous };
+            if let Err(error) = undo.apply(&conn, node) {
+                lock(&self.route_undos).insert(node, undo);
+                return Err(error).context("unpublished route reservation queued for rollback");
+            }
+            return Ok(route::Admission::Offline);
+        }
+        Ok(route::Admission::Accepted)
     }
 
-    pub fn save_routes(&self, node: i64, config: &RouteConfig, batch: &RouteBatch) -> Result<bool> {
+    pub fn save_routes(
+        &self,
+        node: i64,
+        config: &RouteConfig,
+        batch: &RouteBatch,
+        is_current: impl FnOnce() -> bool,
+    ) -> Result<bool> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let newest: Option<i64> =
-            tx.query_row("SELECT max(tested_at) FROM node_route WHERE node_id=?1", [node], |r| r.get(0))?;
-        if config != &read_route_config(&tx)? || newest.is_some_and(|ts| ts > batch.tested_at) {
+        if config.generation != route_generation(&tx)? {
             return Ok(false);
         }
+        // Results arrive serially on each WS connection. The agent's wall clock is display data only.
+        let tested_at = batch.tested_at.min(Utc::now().timestamp());
         {
             let mut insert = tx.prepare_cached(
-                "INSERT OR REPLACE INTO node_route (node_id,carrier,family,region,tested_at,route,inferred,hops,error)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                "INSERT INTO node_route (node_id,carrier,family,region,tested_at,route,inferred,hops,error,completed_request_id)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+                 ON CONFLICT(node_id,family,carrier) DO UPDATE SET region=excluded.region, tested_at=excluded.tested_at,
+                 route=excluded.route, inferred=excluded.inferred, hops=excluded.hops, error=excluded.error,
+                 completed_request_id=coalesce(excluded.completed_request_id, node_route.completed_request_id)",
             )?;
             for r in &batch.results {
                 insert.execute(params![
@@ -1343,13 +1473,17 @@ impl Db {
                     r.carrier,
                     r.family,
                     config.region,
-                    batch.tested_at,
+                    tested_at,
                     r.route,
                     r.inferred,
                     serde_json::to_string(&r.hops)?,
-                    r.error
+                    r.error,
+                    batch.request_id
                 ])?;
             }
+        }
+        if !is_current() {
+            return Ok(false);
         }
         tx.commit()?;
         Ok(true)
@@ -1359,7 +1493,7 @@ impl Db {
     pub fn route_summaries(&self) -> Result<HashMap<i64, Summary>> {
         let conn = self.conn();
         let mut stmt = conn.prepare_cached(
-            "SELECT node_id, region, tested_at, family, carrier, route, inferred FROM node_route",
+            "SELECT node_id, region, tested_at, family, carrier, route, inferred, completed_request_id FROM node_route",
         )?;
         let mut rows = stmt.query([])?;
         let mut summaries = HashMap::<i64, Summary>::new();
@@ -1367,6 +1501,7 @@ impl Db {
             let summary = summaries.entry(r.get(0)?).or_default();
             summary.region = r.get(1)?;
             summary.tested_at = r.get(2)?;
+            summary.completed_request_id = r.get(7)?;
             let family = match r.get_ref(3)?.as_str()? {
                 "v4" => &mut summary.v4,
                 _ => &mut summary.v6,
@@ -1389,15 +1524,17 @@ impl Db {
         let conn = self.conn();
         let mut region = read_route_config(&conn)?.region;
         let mut tested_at: Option<i64> = None;
+        let mut completed_request_id: Option<String> = None;
         let mut results = Vec::new();
         let mut stmt = conn.prepare_cached(
-            "SELECT region, tested_at, carrier, family, route, inferred, hops, error
+            "SELECT region, tested_at, carrier, family, route, inferred, hops, error, completed_request_id
              FROM node_route WHERE node_id=?1 ORDER BY family, carrier",
         )?;
         let mut rows = stmt.query([node])?;
         while let Some(r) = rows.next()? {
             region = r.get(0)?;
             tested_at = Some(r.get(1)?);
+            completed_request_id = r.get(8)?;
             results.push(route::Leg {
                 carrier: r.get(2)?,
                 family: r.get(3)?,
@@ -1407,7 +1544,9 @@ impl Db {
                 error: r.get(7)?,
             });
         }
-        Ok(serde_json::json!({"region":region,"pending":pending,"tested_at":tested_at,"results":results}))
+        Ok(
+            serde_json::json!({"region":region,"pending":pending,"tested_at":tested_at,"results":results,"completed_request_id":completed_request_id}),
+        )
     }
 
     /// Stores the GitHub allow list and drops the bindings of the logins it no
@@ -1455,15 +1594,42 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare_cached(&format!("SELECT {NODE_COLUMNS} FROM node ORDER BY sort, id"))?;
         let rows = stmt.query_map([], |r| Ok(row_to_node(r)))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut nodes = rows.collect::<Result<Vec<_>, _>>()?;
+        self.correct_route_clock(&conn, &mut nodes)?;
+        Ok(nodes)
     }
 
     pub fn node(&self, id: i64) -> Result<Option<Node>> {
-        Ok(self
-            .conn()
+        let conn = self.conn();
+        let mut node = conn
             .prepare_cached(&format!("SELECT {NODE_COLUMNS} FROM node WHERE id = ?1"))?
             .query_row([id], |r| Ok(row_to_node(r)))
-            .optional()?)
+            .optional()?;
+        self.correct_route_clock(&conn, node.as_mut_slice())?;
+        Ok(node)
+    }
+
+    // Restart the cooldown once at the corrected wall time, including after a restore or reconnect.
+    fn correct_route_clock(&self, conn: &Connection, nodes: &mut [Node]) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let mut undos = lock(&self.route_undos);
+        for node in nodes {
+            if let Some(undo) = undos.get(&node.id) {
+                if node.route_requested_at == undo.reserved {
+                    node.route_requested_at = undo.previous;
+                    if undo.apply(conn, node.id).is_err() {
+                        continue;
+                    }
+                }
+                undos.remove(&node.id);
+            }
+            if node.route_requested_at <= now {
+                continue;
+            }
+            conn.execute("UPDATE node SET route_requested_at=?2 WHERE id=?1", params![node.id, now])?;
+            node.route_requested_at = now;
+        }
+        Ok(())
     }
 
     /// Creates a node and returns its id.
@@ -1536,15 +1702,24 @@ impl Db {
     /// carried. Written with each metric row and once more as the session ends,
     /// so an offline node shows the disk it last had rather than the one it
     /// connected with. A capacity absent from `metrics` keeps its stored value.
-    pub fn touch_seen(&self, id: i64, ts: i64, metrics: &serde_json::Value) -> Result<()> {
+    pub fn touch_session_seen(
+        &self,
+        epoch: u64,
+        id: i64,
+        ts: i64,
+        metrics: &serde_json::Value,
+    ) -> Result<()> {
         let n = |k: &str| metrics.get(k).and_then(serde_json::Value::as_i64);
-        self.batched()?
-            .prepare_cached(
-                "UPDATE node SET last_seen=?2, mem_total=COALESCE(?3,mem_total),
+        let conn = match self.batched(epoch)? {
+            Some(conn) => conn,
+            None => return Ok(()),
+        };
+        conn.prepare_cached(
+            "UPDATE node SET last_seen=?2, mem_total=COALESCE(?3,mem_total),
                                  swap_total=COALESCE(?4,swap_total), disk_total=COALESCE(?5,disk_total)
                  WHERE id=?1",
-            )?
-            .execute(params![id, ts, n("mem_total"), n("swap_total"), n("disk_total")])?;
+        )?
+        .execute(params![id, ts, n("mem_total"), n("swap_total"), n("disk_total")])?;
         Ok(())
     }
 
@@ -1702,14 +1877,21 @@ impl Db {
     }
 
     pub fn node_by_token(&self, token: &str) -> Result<Option<i64>> {
-        Ok(self.conn().query_row("SELECT id FROM node WHERE token = ?1", [token], |r| r.get(0)).optional()?)
+        Ok(self.session_by_token(token)?.map(|(node, _)| node))
+    }
+
+    pub fn session_by_token(&self, token: &str) -> Result<Option<(i64, u64)>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row("SELECT id FROM node WHERE token = ?1", [token], |r| Ok((r.get(0)?, self.epoch())))
+            .optional()?)
     }
 
     /// Stores the facts an agent sends on connect and again whenever they change,
     /// and reports whether the node still requires a country lookup for `source`,
     /// the address `agent_ws::country_source` chose. An empty `source` has no
     /// country and is never owed one. Capacities are not among them, even where an agent still
-    /// sends them: they change with every mount, and [`Db::touch_seen`] keeps
+    /// sends them: they change with every mount, and [`Db::touch_session_seen`] keeps
     /// them from the reports.
     ///
     /// A new source invalidates the previous country, so the two move together in
@@ -1717,7 +1899,14 @@ impl Db {
     /// the stored address rather than the one being written. The pair replaced
     /// moves to `country_prev_ip` / `country_prev` if it had an answer, and a
     /// source equal to that address takes its answer back without a lookup.
-    pub fn save_facts(&self, id: i64, f: &serde_json::Value, ip: &str, source: &str) -> Result<bool> {
+    pub fn save_session_facts(
+        &self,
+        epoch: u64,
+        id: i64,
+        f: &serde_json::Value,
+        ip: &str,
+        source: &str,
+    ) -> Result<bool> {
         // Six of these -- os, kernel, arch, virt, cpu_name, agent_version -- go
         // straight into the anonymous public frame, which is rebuilt and pushed to
         // every viewer every two seconds, so without a ceiling one node would
@@ -1725,7 +1914,10 @@ impl Db {
         // to about 60 characters and a CPU model to about 50.
         let s = |k: &str| reported_text(f.get(k).and_then(|v| v.as_str()).unwrap_or(""), 128);
         let n = |k: &str| f.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
-        let conn = self.conn();
+        let conn = match self.session_conn(epoch) {
+            Some(conn) => conn,
+            None => return Ok(false),
+        };
         conn.execute(
             "UPDATE node SET hostname=?2, os=?3, kernel=?4, arch=?5, virt=?6, cpu_name=?7,
                              cpu_cores=?8, agent_version=?9, ip=?10, ipv4=?11, ipv6=?12, country_ip=?13,
@@ -1759,10 +1951,12 @@ impl Db {
     /// Records where the hub saw a node over the address family its session is
     /// not in. Kept apart from `save_facts`, which an agent's hello rewrites: the
     /// two arrive on different connections, in no fixed order.
-    pub fn set_ip_other(&self, id: i64, ip: &str) -> Result<()> {
+    pub fn set_ip_other(&self, epoch: u64, id: i64, ip: &str) -> Result<()> {
         // Unchanged is not written: a reconnecting agent, or a token holder
         // repeating the request, would otherwise cost a write transaction each.
-        self.conn().execute("UPDATE node SET ip_other=?2 WHERE id=?1 AND ip_other<>?2", params![id, ip])?;
+        if let Some(conn) = self.session_conn(epoch) {
+            conn.execute("UPDATE node SET ip_other=?2 WHERE id=?1 AND ip_other<>?2", params![id, ip])?;
+        }
         Ok(())
     }
 
@@ -1785,9 +1979,13 @@ impl Db {
     /// was asked about, so a late answer for an address the node has left is not
     /// an answer about the node. Kept apart from the panel's own writes:
     /// `update_node` never touches this column.
-    pub fn set_country(&self, id: i64, cc: &str, source: &str) -> Result<()> {
-        self.conn()
-            .execute("UPDATE node SET country=?2 WHERE id=?1 AND country_ip=?3", params![id, cc, source])?;
+    pub fn set_session_country(&self, epoch: u64, id: i64, cc: &str, source: &str) -> Result<()> {
+        if let Some(conn) = self.session_conn(epoch) {
+            conn.execute(
+                "UPDATE node SET country=?2 WHERE id=?1 AND country_ip=?3",
+                params![id, cc, source],
+            )?;
+        }
         Ok(())
     }
 
@@ -1893,16 +2091,20 @@ impl Db {
     ///
     /// `booted` is when the machine started, by the hub's clock: the arrival
     /// less the reported uptime.
-    pub fn accumulate(
+    pub fn accumulate_session(
         &self,
+        epoch: u64,
         node_id: i64,
         boot_id: &str,
         (rx, tx): (i64, i64),
         at: DateTime<impl TimeZone>,
         booted: Option<i64>,
-    ) -> Result<Traffic> {
+    ) -> Result<Option<Traffic>> {
         let at = at.with_timezone(&Utc);
-        let conn = self.batched()?;
+        let conn = match self.batched(epoch)? {
+            Some(conn) => conn,
+            None => return Ok(None),
+        };
         let (
             prev_boot,
             last_rx,
@@ -2051,7 +2253,7 @@ impl Db {
         .execute(params![
             node_id, boot_id, rx, tx, total_rx, total_tx, month_rx, month_tx, period, day_rx, day_tx, day
         ])?;
-        Ok(Traffic {
+        Ok(Some(Traffic {
             total_rx,
             total_tx,
             month_rx,
@@ -2060,7 +2262,7 @@ impl Db {
             day_rx,
             day_tx,
             next_reset: next_reset(at, reset_day, reset_time, &billing).timestamp(),
-        })
+        }))
     }
 
     /// Allows the panel to correct a total, for example after moving a node to
@@ -2099,32 +2301,41 @@ impl Db {
 
     // ---- metrics ----
 
-    pub fn insert_metric(&self, node_id: i64, ts: i64, m: &serde_json::Value) -> Result<()> {
+    pub fn insert_session_metric(
+        &self,
+        epoch: u64,
+        node_id: i64,
+        ts: i64,
+        m: &serde_json::Value,
+    ) -> Result<()> {
         let f = |k: &str| m.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
         let n = |k: &str| m.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
-        self.batched()?
-            .prepare_cached(
-                "INSERT OR REPLACE INTO metric
+        let conn = match self.batched(epoch)? {
+            Some(conn) => conn,
+            None => return Ok(()),
+        };
+        conn.prepare_cached(
+            "INSERT OR REPLACE INTO metric
                (node_id, ts, cpu, mem_used, swap_used, disk_used, net_rx, net_tx, tcp, udp, procs,
                 net_rx_max, net_tx_max, cpu_max)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-            )?
-            .execute(params![
-                node_id,
-                ts,
-                f("cpu"),
-                n("mem_used"),
-                n("swap_used"),
-                n("disk_used"),
-                n("net_rx"),
-                n("net_tx"),
-                n("tcp"),
-                n("udp"),
-                n("procs"),
-                n("net_rx_max"),
-                n("net_tx_max"),
-                f("cpu_max")
-            ])?;
+        )?
+        .execute(params![
+            node_id,
+            ts,
+            f("cpu"),
+            n("mem_used"),
+            n("swap_used"),
+            n("disk_used"),
+            n("net_rx"),
+            n("net_tx"),
+            n("tcp"),
+            n("udp"),
+            n("procs"),
+            n("net_rx_max"),
+            n("net_tx_max"),
+            f("cpu_max")
+        ])?;
         Ok(())
     }
 
@@ -2489,6 +2700,19 @@ impl Db {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let id = if t.id > 0 {
+            let changed_family: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ping_task WHERE id=?1 AND family IS NOT ?2)",
+                params![t.id, t.family],
+                |r| r.get(0),
+            )?;
+            if changed_family {
+                // Keep the panel's id and assignments. Rotate only the id echoed by agents,
+                // so a late frame or a buffered minute cannot refill the cleared history.
+                let measurement = next_id(&tx, "ping_task")?;
+                tx.execute("UPDATE ping_task SET measurement_id=?2 WHERE id=?1", params![t.id, measurement])?;
+                tx.execute("DELETE FROM ping_record WHERE task_id=?1", [t.id])?;
+                tx.execute("DELETE FROM ping_hour WHERE task_id=?1", [t.id])?;
+            }
             let updated = tx.execute(
                 "UPDATE ping_task SET name=?2, target=?3, interval=?4, auto_join=?5, carrier=?6, family=?7
                  WHERE id=?1",
@@ -2640,13 +2864,13 @@ impl Db {
     pub fn ping_tasks_for(&self, node_id: i64) -> Result<Vec<serde_json::Value>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT t.id, t.target, t.interval FROM ping_task t
+            "SELECT COALESCE(t.measurement_id,t.id), t.target, t.interval, t.family FROM ping_task t
              JOIN ping_node n ON n.task_id = t.id WHERE n.node_id = ?1 ORDER BY t.id",
         )?;
         let rows = stmt.query_map([node_id], |r| {
             Ok(serde_json::json!({
                 "id": r.get::<_, i64>(0)?, "target": r.get::<_, String>(1)?,
-                "interval": r.get::<_, i64>(2)?
+                "interval": r.get::<_, i64>(2)?, "family": r.get::<_, Option<String>>(3)?
             }))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -2658,8 +2882,7 @@ impl Db {
     /// has samples to label. A probe name is operator-supplied text that
     /// routinely carries a hostname or a customer, and the rest of the table
     /// belongs to nodes this caller may not be able to see.
-    pub fn ping_descriptors(&self, node_id: i64) -> Result<(serde_json::Value, serde_json::Value)> {
-        let conn = self.reader();
+    fn ping_descriptors(conn: &Connection, node_id: i64) -> Result<(serde_json::Value, serde_json::Value)> {
         let mut stmt = conn.prepare(
             "SELECT id, name, carrier, family FROM ping_task
              WHERE id IN (SELECT task_id FROM ping_node WHERE node_id=?1)",
@@ -2682,7 +2905,7 @@ impl Db {
         Ok((names.into(), meta.into()))
     }
 
-    /// Files a node's probe results as `(task_id, ts, latency)`, each only under a
+    /// Files a node's probe results as `(measurement_id, ts, latency)`, each only under a
     /// probe this node is assigned. A result for anything else is dropped rather
     /// than treated as an error, since the agent can do nothing useful with the
     /// distinction.
@@ -2701,17 +2924,25 @@ impl Db {
     ///
     /// The chart's `task_id IN (assignments)` filter hides both afterwards, but
     /// does not prevent the write or its storage.
-    pub fn insert_pings(&self, node_id: i64, results: &[(i64, i64, i64)]) -> Result<()> {
-        let conn = self.batched()?;
+    pub fn insert_session_pings(&self, epoch: u64, node_id: i64, results: &[(i64, i64, i64)]) -> Result<()> {
+        let conn = match self.batched(epoch)? {
+            Some(conn) => conn,
+            None => return Ok(()),
+        };
         let mut insert = conn.prepare_cached(
             "INSERT OR REPLACE INTO ping_record (node_id, task_id, ts, latency)
-             SELECT ?1, ?2, ?3, ?4
-             WHERE EXISTS (SELECT 1 FROM ping_node WHERE task_id = ?2 AND node_id = ?1)",
+             SELECT ?1, t.id, ?3, ?4 FROM ping_node n JOIN ping_task t ON t.id=n.task_id
+             WHERE n.node_id=?1 AND COALESCE(t.measurement_id,t.id)=?2",
         )?;
         for (task_id, ts, latency) in results {
             insert.execute(params![node_id, task_id, ts, latency])?;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn insert_pings(&self, node_id: i64, results: &[(i64, i64, i64)]) -> Result<()> {
+        self.insert_session_pings(self.epoch(), node_id, results)
     }
 
     /// Probe results for one node, one sample per probe per `step` seconds: the
@@ -2741,14 +2972,11 @@ impl Db {
     /// answers and losses, so the loss figures and the range stay exact and the
     /// median is weighted as [`Tally::median`] describes. The minute rows are
     /// bounded as in [`Db::metrics`].
-    pub fn ping_records(
-        &self,
-        node_id: i64,
-        span: Span,
-    ) -> Result<(Vec<serde_json::Value>, serde_json::Value)> {
+    pub fn ping_records(&self, node_id: i64, span: Span) -> Result<PingHistory> {
         let mut reader = self.reader();
-        // One snapshot for every statement below, as in `metrics`.
+        // A family change must never split the descriptors and samples across two snapshots.
         let conn = reader.transaction()?;
+        let (probes, probe_meta) = Self::ping_descriptors(&conn, node_id)?;
         let step = span.step;
         let mut out = Vec::new();
         // Per probe in the bucket being filled.
@@ -2834,7 +3062,7 @@ impl Db {
                 (task.to_string(), serde_json::json!(100.0 * lost as f64 / samples as f64))
             })
             .collect();
-        Ok((out, serde_json::Value::Object(loss)))
+        Ok(PingHistory { ping: out, loss: loss.into(), probes, probe_meta })
     }
 
     // ---- the database file itself ----
@@ -3013,7 +3241,9 @@ impl Db {
         // could not use while reporting a failure to the panel -- the one
         // arrangement in which the restore has failed and the original data is
         // also gone.
-        migrate(&candidate, version)?;
+        if version < SCHEMA_VERSION {
+            migrate(&candidate, version)?;
+        }
         // The migration lands in a -wal beside a backup taken from a running hub.
         // Checkpointed here so the copy below reads a single file.
         let _ = candidate.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
@@ -3040,6 +3270,15 @@ impl Db {
                 refuse!("{NOT_A_BACKUP}：{table} 表缺少字段 {}", missing.join("、"));
             }
         }
+        // Same-version uploads also need the id checks and high marks. Run them
+        // only after checking the columns the file claims to have.
+        if version == SCHEMA_VERSION {
+            migrate(&candidate, version)?;
+        }
+        if let Err(e) = reconcile_route_config(&candidate) {
+            refuse!("备份的回程设置无效：{e:#}");
+        }
+        candidate.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         Ok(())
     }
 
@@ -3060,6 +3299,8 @@ impl Db {
         let mut conn = self.conn();
         let live = ID_TABLES.map(|table| issued(&conn, table));
         conn.restore(rusqlite::MAIN_DB, src, None::<fn(rusqlite::backup::Progress)>)?;
+        self.restore_epoch.fetch_add(1, Ordering::Relaxed);
+        lock(&self.route_undos).clear();
         for (table, live) in ID_TABLES.into_iter().zip(live) {
             let kept = live.and_then(|live| {
                 let id = issued(&conn, table)?.max(live);
@@ -3180,21 +3421,30 @@ fn close_bucket(out: &mut Vec<serde_json::Value>, open: &mut Vec<(i64, Tally)>, 
 /// row. The high mark lives in `setting`, so a backup carries it; without one,
 /// as after an upgrade, the table's own highest id stands in.
 fn next_id(tx: &rusqlite::Transaction<'_>, table: &str) -> Result<i64> {
-    let id = issued(tx, table)? + 1;
+    let id =
+        issued(tx, table)?.checked_add(1).with_context(|| crate::Shown(format!("{table} 编号已用尽")))?;
     put_setting(tx, &format!("{table}_id_issued"), &id.to_string())?;
     Ok(id)
 }
 
 /// The highest id `table` has issued, by its high mark or its rows.
 fn issued(conn: &Connection, table: &str) -> Result<i64> {
-    Ok(conn.query_row(
+    let highest: i64 = conn.query_row(
         &format!(
             "SELECT MAX(COALESCE((SELECT CAST(value AS INTEGER) FROM setting WHERE key = ?1), 0),
                         COALESCE((SELECT MAX(id) FROM {table}), 0))"
         ),
         [format!("{table}_id_issued")],
         |r| r.get(0),
-    )?)
+    )?;
+    if table != "ping_task" {
+        return Ok(highest);
+    }
+    let measurement: i64 =
+        conn.query_row("SELECT COALESCE(MAX(COALESCE(measurement_id,id)),0) FROM ping_task", [], |r| {
+            r.get(0)
+        })?;
+    Ok(highest.max(measurement))
 }
 
 /// The tables whose ids [`next_id`] issues.
@@ -3204,8 +3454,50 @@ fn setting(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(conn.query_row("SELECT value FROM setting WHERE key = ?1", [key], |r| r.get(0)).optional()?)
 }
 
+fn route_generation(conn: &Connection) -> Result<u64> {
+    Ok(setting(conn, "route_generation")?.context("missing route generation")?.parse()?)
+}
+
 fn read_route_config(conn: &Connection) -> Result<RouteConfig> {
-    Ok(setting(conn, "route_targets")?.map(|s| serde_json::from_str(&s)).transpose()?.unwrap_or_default())
+    let mut config: RouteConfig =
+        setting(conn, "route_targets")?.map(|s| serde_json::from_str(&s)).transpose()?.unwrap_or_default();
+    config.generation = route_generation(conn)?;
+    Ok(config)
+}
+
+// Keep the fully expanded setting readable by older hubs, but re-expand only the operator's overrides on upgrade.
+fn reconcile_route_config(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let config = match setting(&tx, "route_target_overrides")? {
+        Some(raw) => {
+            let config = RouteConfig::from_setting(&serde_json::from_str(&raw)?)?;
+            put_setting(&tx, "route_targets", &serde_json::to_string(&config)?)?;
+            config
+        }
+        None => match setting(&tx, "route_targets")? {
+            Some(raw) => {
+                let legacy: RouteConfig = serde_json::from_str(&raw)?;
+                RouteConfig::from_setting(&serde_json::to_value(legacy)?)?
+            }
+            None => RouteConfig::default(),
+        },
+    };
+    update_route_basis(&tx, &config)?;
+    tx.execute("DELETE FROM node_route WHERE tested_at > ?1", [Utc::now().timestamp()])?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn update_route_basis(conn: &Connection, config: &RouteConfig) -> Result<()> {
+    let mut targets = config.targets.each_ref();
+    targets.sort_by_key(|t| (&t.family, &t.carrier));
+    let basis = serde_json::to_string(&(&config.region, targets))?;
+    if setting(conn, "route_basis")?.as_deref() != Some(&basis) || route_generation(conn).is_err() {
+        conn.execute("DELETE FROM node_route", [])?;
+        put_setting(conn, "route_basis", &basis)?;
+        put_setting(conn, "route_generation", &rand::random::<u64>().to_string())?;
+    }
+    Ok(())
 }
 
 fn put_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
@@ -3328,6 +3620,36 @@ pub fn period_start(today: NaiveDate, reset_day: u32) -> NaiveDate {
         reset_in(today.year() - 1, 12, reset_day)
     } else {
         reset_in(today.year(), today.month() - 1, reset_day)
+    }
+}
+
+#[cfg(test)]
+impl Db {
+    pub fn touch_seen(&self, id: i64, ts: i64, metrics: &serde_json::Value) -> Result<()> {
+        self.touch_session_seen(self.epoch(), id, ts, metrics)
+    }
+
+    pub fn insert_metric(&self, id: i64, ts: i64, metrics: &serde_json::Value) -> Result<()> {
+        self.insert_session_metric(self.epoch(), id, ts, metrics)
+    }
+
+    pub fn save_facts(&self, id: i64, facts: &serde_json::Value, ip: &str, source: &str) -> Result<bool> {
+        self.save_session_facts(self.epoch(), id, facts, ip, source)
+    }
+
+    pub fn set_country(&self, id: i64, cc: &str, source: &str) -> Result<()> {
+        self.set_session_country(self.epoch(), id, cc, source)
+    }
+
+    pub fn accumulate(
+        &self,
+        id: i64,
+        boot_id: &str,
+        counters: (i64, i64),
+        at: DateTime<impl TimeZone>,
+        booted: Option<i64>,
+    ) -> Result<Traffic> {
+        self.accumulate_session(self.epoch(), id, boot_id, counters, at, booted)?.context("database replaced")
     }
 }
 
@@ -3522,6 +3844,77 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_busy_route_undo_recovers_without_consuming_cooldown() {
+        let scratch = Scratch::new();
+        let db = Db::open(&scratch.0).unwrap();
+        db.conn().busy_timeout(std::time::Duration::ZERO).unwrap();
+        let id = db.create_node(&Node { public: true, ..Default::default() }, "shared").unwrap();
+        db.set_route_settings(None, Some(true)).unwrap();
+        let other = Connection::open(&scratch.0).unwrap();
+        let stamp =
+            || other.query_row("SELECT route_requested_at FROM node", [], |r| r.get::<_, i64>(0)).unwrap();
+        let now = Utc::now().timestamp();
+        for previous in [0, now - 2000] {
+            other.execute("UPDATE node SET route_requested_at=?1", [previous]).unwrap();
+            let failed = db
+                .mark_route_request(id, previous, now, true, || {
+                    assert_eq!(stamp(), now);
+                    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+                    false
+                })
+                .unwrap_err();
+            assert_eq!(error_code(&failed), Some(rusqlite::ErrorCode::DatabaseBusy));
+            db.commit_batch();
+            assert_eq!(db.node(id).unwrap().unwrap().route_requested_at, previous);
+            assert_eq!(stamp(), now);
+            other.execute_batch("ROLLBACK").unwrap();
+            if previous == 0 {
+                db.commit_batch();
+                assert_eq!(stamp(), previous);
+            }
+            for admin in [true, false] {
+                assert!(route::can_run(previous, now, admin));
+            }
+            assert_eq!(
+                db.mark_route_request(id, previous, now, false, || true).unwrap(),
+                route::Admission::Accepted
+            );
+            db.commit_batch();
+            assert_eq!(stamp(), now, "the next same-second admission must survive");
+        }
+    }
+
+    #[test]
+    fn a_failed_undo_never_overwrites_a_changed_or_restored_stamp() {
+        let scratch = Scratch::new();
+        let db = Db::open(&scratch.0).unwrap();
+        let id = node(&db, 1);
+        let backup = Scratch::new();
+        db.mark_route_request(id, 0, 100, true, || true).unwrap();
+        db.backup_into(&backup.0).unwrap();
+        db.check_backup(&backup.0).unwrap();
+        db.execute_for_test(
+            "UPDATE node SET route_requested_at=0;
+            CREATE TRIGGER fail_undo BEFORE UPDATE OF route_requested_at ON node
+            WHEN NEW.route_requested_at=0 BEGIN SELECT RAISE(FAIL,'denied'); END;",
+        );
+        assert!(db.mark_route_request(id, 0, 100, true, || false).is_err());
+        assert_eq!(db.nodes().unwrap()[0].route_requested_at, 0);
+        db.execute_for_test("UPDATE node SET route_requested_at=200");
+        db.commit_batch();
+        assert_eq!(db.node(id).unwrap().unwrap().route_requested_at, 200);
+        db.execute_for_test(
+            "DROP TRIGGER fail_undo;
+            CREATE TRIGGER fail_undo BEFORE UPDATE OF route_requested_at ON node
+            WHEN NEW.route_requested_at=200 BEGIN SELECT RAISE(FAIL,'denied'); END;",
+        );
+        assert!(db.mark_route_request(id, 200, 100, true, || false).is_err());
+        db.restore_from(&backup.0).unwrap();
+        db.commit_batch();
+        assert_eq!(db.node(id).unwrap().unwrap().route_requested_at, 100);
+    }
+
     /// The history charts read through their own connection, so a scan never
     /// holds up the writer: a week of eight 10-second probes is 486 ms, which
     /// every agent report would otherwise wait out.
@@ -3548,8 +3941,9 @@ mod tests {
             let db = db.clone();
             move || {
                 let span = Span::minutes(0, 60);
-                let (metrics, pings) = (db.metrics(id, span).unwrap(), db.ping_records(id, span).unwrap().0);
-                send.send((metrics, pings, db.ping_descriptors(id).unwrap().0)).unwrap();
+                let metrics = db.metrics(id, span).unwrap();
+                let history = db.ping_records(id, span).unwrap();
+                send.send((metrics, history.ping, history.probes)).unwrap();
             }
         });
         // Bounded, so a read that does wait fails here rather than hanging the
@@ -4370,6 +4764,118 @@ mod tests {
         assert!(fresh > task, "the newest probe's id is issued again");
     }
 
+    #[test]
+    fn opening_or_restoring_repairs_missing_and_lagging_measurement_marks() {
+        let source = Scratch::new();
+        let db = Db::open(&source.0).unwrap();
+        let mut task = PingTask {
+            name: "probe".into(),
+            target: "localhost:80".into(),
+            interval: 60,
+            family: Some("v4".into()),
+            ..Default::default()
+        };
+        task.id = db.save_ping_task(&task).unwrap();
+        task.family = Some("v6".into());
+        assert_eq!(db.save_ping_task(&task).unwrap(), 1);
+        task.id = 0;
+        for change in [
+            "DELETE FROM setting WHERE key='ping_task_id_issued'",
+            "UPDATE setting SET value='1' WHERE key='ping_task_id_issued'",
+        ] {
+            for restore in [false, true] {
+                let backup = Scratch::new();
+                db.backup_into(&backup.0).unwrap();
+                Connection::open(&backup.0).unwrap().execute(change, []).unwrap();
+                let live = Scratch::new();
+                let opened = match restore {
+                    false => Db::open(&backup.0).unwrap(),
+                    true => {
+                        let live = Db::open(&live.0).unwrap();
+                        live.check_backup(&backup.0).unwrap();
+                        let checked = Connection::open(&backup.0).unwrap();
+                        assert_eq!(setting(&checked, "ping_task_id_issued").unwrap().as_deref(), Some("2"));
+                        live.restore_from(&backup.0).unwrap();
+                        live
+                    }
+                };
+                assert_eq!(opened.get("ping_task_id_issued").as_deref(), Some("2"));
+                assert_eq!(opened.save_ping_task(&task).unwrap(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn exhausted_ids_block_only_operations_needing_a_new_number() {
+        let live = Scratch::new();
+        let db = Db::open(&live.0).unwrap();
+        let backup = Scratch::new();
+        db.backup_into(&backup.0).unwrap();
+        Connection::open(&backup.0)
+            .unwrap()
+            .execute("UPDATE setting SET value=?1 WHERE key='ping_task_id_issued'", [i64::MAX - 1])
+            .unwrap();
+        db.check_backup(&backup.0).unwrap();
+        db.restore_from(&backup.0).unwrap();
+        let id = node(&db, 1);
+        let task = PingTask {
+            name: "last".into(),
+            target: "localhost:80".into(),
+            interval: 60,
+            nodes: vec![id],
+            family: Some("v4".into()),
+            ..Default::default()
+        };
+        assert_eq!(db.save_ping_task(&task).unwrap(), i64::MAX);
+        drop(db);
+
+        let db = Db::open(&live.0).unwrap();
+        db.set("node_id_issued", &i64::MAX.to_string()).unwrap();
+        let backup = Scratch::new();
+        db.backup_into(&backup.0).unwrap();
+        db.check_backup(&backup.0).unwrap();
+        db.restore_from(&backup.0).unwrap();
+        db.insert_pings(id, &[(i64::MAX, 60, 23)]).unwrap();
+        let error = db.create_node(&Node::default(), "another").unwrap_err();
+        assert_eq!(error.to_string(), "node 编号已用尽");
+        let rotate = PingTask { id: i64::MAX, family: Some("v6".into()), ..task.clone() };
+        for change in [&task, &rotate] {
+            let error = db.save_ping_task(change).unwrap_err();
+            assert_eq!(error.downcast_ref::<crate::Shown>().unwrap().0, "ping_task 编号已用尽");
+        }
+        drop(db);
+
+        let db = Db::open(&live.0).unwrap();
+        let tasks = db.ping_tasks().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].family.as_deref(), Some("v4"));
+        assert_eq!(db.save_ping_task(&tasks[0]).unwrap(), i64::MAX);
+        assert_eq!(db.ping_tasks_for(id).unwrap()[0]["id"], i64::MAX);
+        assert_eq!(db.ping_records(id, Span::minutes(0, 60)).unwrap().ping[0]["latency"], 23);
+    }
+
+    #[test]
+    fn invalid_measurement_ids_are_rejected_before_replacement() {
+        let scratch = Scratch::new();
+        let db = Db::open(&scratch.0).unwrap();
+        node(&db, 1);
+        for invalid in ["0", "-1", "1.5", "'bad'", "2"] {
+            let bad = Scratch::new();
+            db.backup_into(&bad.0).unwrap();
+            Connection::open(&bad.0)
+                .unwrap()
+                .execute_batch(&format!(
+                    "DROP INDEX ping_measurement;
+                 INSERT INTO ping_task(id,name,target,interval,measurement_id)
+                 VALUES(1,'a','localhost:80',60,{invalid}), (2,'b','localhost:80',60,NULL)"
+                ))
+                .unwrap();
+            assert!(db.check_backup(&bad.0).unwrap_err().to_string().contains("测量编号"));
+            assert!(Db::open(&bad.0).is_err());
+            assert!(db.ping_tasks().unwrap().is_empty());
+        }
+    }
+
     /// An earlier build deleting a node or a probe runs only its own statements,
     /// those of v1.3.1 below, and knows nothing of `ping_hour`. Rows it leaves
     /// would stay behind under an id no node or probe holds, once the newer
@@ -4503,7 +5009,7 @@ mod tests {
     fn the_address_seen_in_the_other_family_survives_a_hello() {
         let db = db();
         let id = node(&db, 1);
-        db.set_ip_other(id, "2001:db8:1::9").unwrap();
+        db.set_ip_other(db.epoch(), id, "2001:db8:1::9").unwrap();
         db.save_facts(
             id,
             &serde_json::json!({"ipv4": "10.0.0.5", "ipv6": "fd00::5"}),
@@ -4705,7 +5211,7 @@ mod tests {
         assert_eq!(listed, vec![b, a, c], "a new probe starts at the end");
 
         db.insert_pings(id, &[(a, 0, 10), (a, 60, 10), (b, 60, 20), (c, 60, 30)]).unwrap();
-        let rows = db.ping_records(id, Span::minutes(0, 60)).unwrap().0;
+        let rows = db.ping_records(id, Span::minutes(0, 60)).unwrap().ping;
         let drawn: Vec<_> =
             rows.iter().map(|r| (r["task_id"].as_i64().unwrap(), r["ts"].as_i64().unwrap())).collect();
         assert_eq!(drawn, vec![(b, 60), (a, 0), (a, 60), (c, 60)]);
@@ -4777,8 +5283,8 @@ mod tests {
                     assert!(d.abs() <= slack, "{key} at {step}s: {g} {w}");
                 }
             }
-            let ((got, got_loss), (want, want_loss)) =
-                (db.ping_records(id, hourly).unwrap(), db.ping_records(id, minutes).unwrap());
+            let PingHistory { ping: got, loss: got_loss, .. } = db.ping_records(id, hourly).unwrap();
+            let PingHistory { ping: want, loss: want_loss, .. } = db.ping_records(id, minutes).unwrap();
             assert_eq!(got_loss, want_loss, "the window's loss is exact");
             assert_eq!(got.len(), want.len());
             for (g, w) in got.iter().zip(&want) {
@@ -5042,6 +5548,119 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn released_route_databases_upgrade_and_restore_without_relabelling_old_results() {
+        for restore in [false, true] {
+            for mode in ["v15", "default", "custom", "broken"] {
+                let scratch = Scratch::new();
+                let old = Connection::open(&scratch.0).unwrap();
+                old.execute_batch(include_str!("testdata/schema-v1.6.0.sql")).unwrap();
+                old.execute_batch(
+                    "INSERT INTO node(id,name,token,created_at) VALUES(1,'fixture','t',1);
+                     INSERT INTO ping_task(id,name,target) VALUES(1,'ct','localhost:80');
+                     INSERT INTO ping_node VALUES(1,1);",
+                )
+                .unwrap();
+                if mode != "v15" {
+                    old.execute_batch(include_str!("testdata/upgrade-v1.7.1.sql")).unwrap();
+                    old.execute_batch(
+                        "UPDATE node SET tags='[\"keep\"]',route_requested_at=777;
+                         UPDATE ping_task SET family='v6',carrier='ct';",
+                    )
+                    .unwrap();
+                    let mut targets = Vec::new();
+                    for family in ["v4", "v6"] {
+                        for carrier in ["ct", "cu", "cm"] {
+                            targets.push(serde_json::json!({"family":family,"carrier":carrier,"host":"probe.example.org"}));
+                            old.execute(
+                                "INSERT INTO node_route VALUES(1,?1,?2,'厦门',1234,'163',0,'[]',NULL)",
+                                params![carrier, family],
+                            )
+                            .unwrap();
+                        }
+                    }
+                    if mode == "broken" {
+                        targets.truncate(2);
+                    }
+                    if mode != "default" {
+                        let saved = serde_json::json!({"region":"厦门","targets":targets,"interval_secs":42});
+                        put_setting(&old, "route_targets", &saved.to_string()).unwrap();
+                    }
+                }
+                drop(old);
+                let live = Scratch::new();
+                let db = match restore {
+                    false => Db::open(&scratch.0).unwrap(),
+                    true => {
+                        let db = Db::open(&live.0).unwrap();
+                        let checked = db.check_backup(&scratch.0);
+                        if mode == "broken" {
+                            assert!(checked.is_err());
+                            assert!(db.nodes().unwrap().is_empty());
+                            continue;
+                        }
+                        checked.unwrap();
+                        db.restore_from(&scratch.0).unwrap();
+                        db
+                    }
+                };
+                assert!(db.route_summaries().unwrap().is_empty());
+                let node = db.node(1).unwrap().unwrap();
+                assert_eq!(node.name, "fixture");
+                let task = db.ping_tasks_for(1).unwrap().remove(0);
+                assert_eq!(task["id"], 1);
+                if mode != "v15" {
+                    assert_eq!(node.tags, ["keep"]);
+                    assert_eq!(node.route_requested_at, 777);
+                    assert_eq!(task["family"], "v6");
+                }
+                if mode == "broken" {
+                    assert!(db.route_config().is_err());
+                    continue;
+                }
+                let config = db.route_config().unwrap();
+                if mode == "custom" {
+                    assert_eq!(config.region, "厦门");
+                    assert_eq!(config.interval_secs, 42);
+                    assert!(config.targets.iter().all(|t| t.host == "probe.example.org"));
+                    continue;
+                }
+                assert_eq!(config.targets, RouteConfig::default().targets);
+            }
+        }
+    }
+
+    #[test]
+    fn broken_settings_can_be_reset_without_reusing_measurements() {
+        let scratch = Scratch::new();
+        let db = Db::open(&scratch.0).unwrap();
+        let id = node(&db, 1);
+        let initial = db.route_config().unwrap();
+        let raw = serde_json::json!({"targets":[{"carrier":"ct","family":"v4","host":"example.org"}]});
+        let custom = RouteConfig::from_setting(&raw).unwrap();
+        db.set_route_settings(Some((&custom, &raw)), None).unwrap();
+        db.set_route_settings(Some((&RouteConfig::default(), &serde_json::Value::Null)), None).unwrap();
+        assert_ne!(initial.generation, db.route_config().unwrap().generation);
+        db.set("route_targets", &raw.to_string()).unwrap();
+        drop(db);
+        let db = Db::open(&scratch.0).unwrap();
+        assert!(db.route_config().is_err());
+        assert!(db.node(id).unwrap().is_some());
+        db.set_route_settings(Some((&RouteConfig::default(), &serde_json::Value::Null)), None).unwrap();
+        assert_eq!(db.route_config().unwrap().targets, initial.targets);
+    }
+
+    #[test]
+    fn a_failed_target_write_rolls_back_public_retest_permission() {
+        let db = db();
+        db.execute_for_test("CREATE TRIGGER deny_targets BEFORE INSERT ON setting WHEN NEW.key='route_targets' BEGIN SELECT RAISE(FAIL,'full'); END");
+        let raw = serde_json::json!({"region":"厦门"});
+        let config = RouteConfig::from_setting(&raw).unwrap();
+        assert!(db.set_route_settings(Some((&config, &raw)), Some(true)).is_err());
+        assert!(!db.public_retest());
+        assert!(db.get("route_target_overrides").is_none());
+    }
+
     /// v1.0.0's schema, opened by this build through the startup path. Fails on
     /// a column `SCHEMA` gained without a migration or the reverse, on an index
     /// in `SCHEMA` over a column only a migration adds, and on a migration that
@@ -5067,10 +5686,10 @@ mod tests {
             );
         }
         let upgraded = dump(&db.conn());
-        // One row per table, plus the id high marks `open` records.
+        // One row per table, id high marks, route basis and generation.
         assert_eq!(
             upgraded.len(),
-            TABLES.len() - MIGRATED_TABLES.len() + ID_TABLES.len(),
+            TABLES.len() - MIGRATED_TABLES.len() + ID_TABLES.len() + 2,
             "every row survives: {upgraded:#?}"
         );
 
@@ -5168,11 +5787,15 @@ mod tests {
         };
         let task = probe(vec![id], 0);
         db.insert_pings(id, &[(task, 100, 42)]).unwrap();
-        assert_eq!(db.ping_records(id, Span::minutes(0, 60)).unwrap().0.len(), 1, "an assigned probe draws");
+        assert_eq!(
+            db.ping_records(id, Span::minutes(0, 60)).unwrap().ping.len(),
+            1,
+            "an assigned probe draws"
+        );
 
         probe(vec![], task);
         assert!(
-            db.ping_records(id, Span::minutes(0, 60)).unwrap().0.is_empty(),
+            db.ping_records(id, Span::minutes(0, 60)).unwrap().ping.is_empty(),
             "an unassigned one does not"
         );
 
@@ -5180,7 +5803,7 @@ mod tests {
         // over.
         probe(vec![id], task);
         assert_eq!(
-            db.ping_records(id, Span::minutes(0, 60)).unwrap().0.len(),
+            db.ping_records(id, Span::minutes(0, 60)).unwrap().ping.len(),
             1,
             "and it comes back with its history"
         );
@@ -5188,10 +5811,14 @@ mod tests {
         // The names accompany those samples and follow the same filter: a probe
         // name is operator-supplied text that routinely carries a hostname or a
         // customer.
-        assert_eq!(db.ping_descriptors(id).unwrap().0[&task.to_string()], "cm");
+        assert_eq!(db.ping_records(id, Span::minutes(0, 60)).unwrap().probes[&task.to_string()], "cm");
         let other = node(&db, 1);
         assert!(
-            db.ping_descriptors(other).unwrap().0.as_object().is_some_and(|m| m.is_empty()),
+            db.ping_records(other, Span::minutes(0, 60))
+                .unwrap()
+                .probes
+                .as_object()
+                .is_some_and(|m| m.is_empty()),
             "a node the probe was never assigned to must not learn its name"
         );
     }

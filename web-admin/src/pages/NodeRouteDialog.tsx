@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { AlertCircle, Copy, RefreshCw, Route } from "lucide-react"
 import { toast } from "sonner"
 
@@ -17,7 +17,6 @@ import { copy } from "@/components/common"
 import { nameText } from "@/components/pickers"
 import {
   api,
-  ApiError,
   CARRIER_LABELS,
   DEFAULT_ROUTE_REGION,
   normalizeNodeRouteDetail,
@@ -62,133 +61,74 @@ export function NodeRouteDialog({
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [retesting, setRetesting] = useState(false)
-  const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const [refresh, setRefresh] = useState(0)
+  const post = useRef<AbortController | null>(null)
+  const expected = useRef<string | undefined>(undefined)
+  const [notice, setNotice] = useState("")
 
-  const clearPoll = useCallback(() => {
-    if (pollTimerRef.current) {
-      clearInterval(pollTimerRef.current)
-      pollTimerRef.current = null
-    }
-  }, [])
+  useEffect(() => () => post.current?.abort(), [])
 
-  const fetchRoute = useCallback(async () => {
-    try {
-      const raw = await api<unknown>(`/nodes/${node.id}/route`)
-      const parsed = normalizeNodeRouteDetail(raw)
-      return { ok: true as const, data: parsed }
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 404) {
-        return {
-          ok: true as const,
-          data: {
-            tested_at: null,
-            region: node.route?.region?.trim() || DEFAULT_ROUTE_REGION,
-            pending: Boolean(node.route?.pending),
-            results: [],
-          },
+  useEffect(() => {
+    if (retesting) return
+    const controller = new AbortController()
+    const { signal } = controller
+    let timer: ReturnType<typeof setTimeout>
+
+    async function read() {
+      try {
+        const raw = await api<unknown>(`/nodes/${node.id}/route`, { signal })
+        if (signal.aborted) return
+        const current = normalizeNodeRouteDetail(raw)
+        setDetail(current)
+        setLoading(false)
+        setError(null)
+        if (current.pending && node.online) {
+          expected.current = current.pending_request_id ?? expected.current
+          setNotice("")
+          timer = setTimeout(read, 3000)
+          return
         }
-      }
-      return {
-        ok: false as const,
-        error: e instanceof Error ? e.message : "加载回程结果失败",
+        if (expected.current) {
+          const completed = current.completed_request_id === expected.current
+          setNotice(completed ? "" : node.online ? "检测中断或超时，未收到新结果" : "节点已离线，检测中断")
+          expected.current = undefined
+        }
+        if (node.online && current.can_retest === false) timer = setTimeout(read, 3000)
+      } catch (e) {
+        if (signal.aborted) return
+        setLoading(false)
+        setError((e as Error).message)
       }
     }
-  }, [node.id, node.route?.pending, node.route?.region])
-
-  const reload = useCallback(
-    async (silent = false) => {
-      if (!silent) {
-        setLoading(true)
-        setError(null)
-      }
-      const res = await fetchRoute()
-      if (res.ok) {
-        setDetail(res.data)
-        setError(null)
-        if (!res.data.pending) clearPoll()
-      } else if (!silent) {
-        setError(res.error)
-      }
-      if (!silent) setLoading(false)
-    },
-    [clearPoll, fetchRoute],
-  )
-
-  useEffect(() => {
-    let cancelled = false
-    void fetchRoute().then((res) => {
-      if (cancelled) return
-      if (res.ok) {
-        setDetail(res.data)
-        setError(null)
-        if (!res.data.pending) clearPoll()
-      } else {
-        setError(res.error)
-      }
-      setLoading(false)
-    })
+    void read()
     return () => {
-      cancelled = true
-      clearPoll()
+      controller.abort()
+      clearTimeout(timer)
     }
-  }, [clearPoll, fetchRoute])
+  }, [node.id, node.online, node.route?.pending, node.route?.tested_at, node.route?.completed_request_id,
+    node.route?.can_retest, refresh, retesting])
 
-  // Also reload when WS pushes a newer tested_at or clears pending
-  const lastPushTestedAt = node.route?.tested_at ?? null
-  const lastPushPending = Boolean(node.route?.pending)
-  useEffect(() => {
-    if (!lastPushTestedAt || lastPushPending) return
-    let cancelled = false
-    void fetchRoute().then((res) => {
-      if (cancelled || !res.ok) return
-      setDetail(res.data)
-      if (!res.data.pending) clearPoll()
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [clearPoll, fetchRoute, lastPushPending, lastPushTestedAt])
-
-  const isPending = retesting || Boolean(detail?.pending || node.route?.pending)
+  const isPending = retesting || Boolean(node.online && !error && detail?.pending)
+  const cooling = !isPending && (node.route?.can_retest === false || detail?.can_retest === false)
+  const reload = () => setRefresh((value) => value + 1)
 
   async function triggerRetest() {
-    if (isPending) return
+    const controller = new AbortController()
+    post.current = controller
     setRetesting(true)
+    setNotice("")
     try {
-      await api(`/nodes/${node.id}/route-test`, { method: "POST" })
-      toast.success("已下发回程检测任务")
-      setDetail((prev) =>
-        prev
-          ? { ...prev, pending: true }
-          : {
-              tested_at: node.route?.tested_at ?? null,
-              region: node.route?.region?.trim() || DEFAULT_ROUTE_REGION,
-              pending: true,
-              results: [],
-            },
-      )
+      const accepted = await api<{ request_id?: string }>(`/nodes/${node.id}/route-test`, {
+        method: "POST", signal: controller.signal,
+      })
+      if (controller.signal.aborted) return
+      expected.current = accepted?.request_id
+      setDetail((prev) => prev && { ...prev, pending: true })
       onRetested()
-      clearPoll()
-      let ticks = 0
-      pollTimerRef.current = setInterval(() => {
-        ticks += 1
-        void reload(true)
-        if (ticks >= 12) clearPoll()
-      }, 3000)
     } catch (e) {
-      if (e instanceof ApiError) {
-        if (e.status === 409) {
-          toast.error(e.message || "节点当前离线，无法重测")
-        } else if (e.status === 429) {
-          toast.error(e.message || "重测冷却中，同节点 60 秒内仅可触发一次")
-        } else {
-          toast.error(e.message)
-        }
-      } else {
-        toast.error((e as Error).message || "触发重测失败")
-      }
+      if (!controller.signal.aborted) toast.error((e as Error).message)
     } finally {
-      setRetesting(false)
+      if (!controller.signal.aborted) setRetesting(false)
     }
   }
 
@@ -228,8 +168,8 @@ export function NodeRouteDialog({
                 type="button"
                 size="xs"
                 variant="ghost"
-                disabled={loading}
-                onClick={() => void reload(false)}
+                disabled={loading || retesting}
+                onClick={reload}
               >
                 刷新视图
               </Button>
@@ -237,15 +177,16 @@ export function NodeRouteDialog({
                 type="button"
                 size="xs"
                 variant="outline"
-                disabled={isPending || !node.online}
+                disabled={loading || Boolean(error) || isPending || cooling || !node.online}
                 title={!node.online ? "节点离线，无法重测" : "立即触发 agent 重新检测回程"}
                 onClick={() => void triggerRetest()}
               >
                 <RefreshCw className={isPending ? "animate-spin" : ""} />
-                {isPending ? "检测中…" : "重测"}
+                {isPending ? "检测中…" : cooling && node.online ? "冷却中" : "重测"}
               </Button>
             </span>
           </DialogDescription>
+          {notice && <p role="status" className="text-sm text-muted-foreground">{notice}</p>}
         </DialogHeader>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4 [scrollbar-gutter:stable]">
@@ -257,7 +198,7 @@ export function NodeRouteDialog({
                 <AlertCircle className="size-4 shrink-0" />
                 {error}
               </span>
-              <Button size="xs" variant="outline" onClick={() => void reload(false)}>
+              <Button size="xs" variant="outline" onClick={reload}>
                 重试
               </Button>
             </div>

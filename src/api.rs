@@ -507,7 +507,8 @@ fn with_visible_nodes<T>(
             let agent = agents.get(&n.id);
             let mut view = node_view(n, agent, traffic.get(&n.id).unwrap_or(&none), full, now, &hub);
             view.route = routes.remove(&n.id).map(|mut summary| {
-                summary.pending = agent.is_some_and(|a| a.route.pending());
+                summary.pending_request_id = agent.and_then(|a| a.route.pending_id()).map(str::to_owned);
+                summary.pending = summary.pending_request_id.is_some();
                 summary.can_retest = retest
                     && agent.is_some_and(|a| !a.tx.is_closed())
                     && !summary.pending
@@ -631,20 +632,23 @@ pub async fn metrics(
     // an await, so exactly four callers are inside it at once rather than however
     // many worker threads happen to exist.
     let built = tokio::task::spawn_blocking(move || {
+        let metrics = if want_metrics { app.db.metrics(id, span)? } else { vec![] };
         // Probe names accompany the samples they label, so the page needs no
         // second request. Names and carrier/family only: targets and assignments remain behind
         // `Admin`. Skipped when probes were not requested, since the resources tab
         // has nothing to label and this costs a turn at the reader.
-        let (probes, probe_meta) =
-            if want_ping { app.db.ping_descriptors(id)? } else { (json!({}), json!({})) };
-        let metrics = if want_metrics { app.db.metrics(id, span)? } else { vec![] };
         // `loss` is per probe across the whole window, alongside the per-bucket
         // `loss` on the rows. Both are required and neither replaces the other:
         // the row figure is what a tooltip reads, while the window figure is the
         // only one that can be accurate, since the denominators it divides by are
         // gone by the time the rows are built. Additive, so a theme unaware of it
         // continues to work.
-        let (ping, loss) = if want_ping { app.db.ping_records(id, span)? } else { (vec![], json!({})) };
+        let db::PingHistory { ping, loss, probes, probe_meta } = match want_ping {
+            true => app.db.ping_records(id, span)?,
+            false => {
+                db::PingHistory { ping: vec![], loss: json!({}), probes: json!({}), probe_meta: json!({}) }
+            }
+        };
         // `step` is the seconds each point spans, against which a row's `minutes`
         // is read; inferred from the stamps instead, it would be missing for a
         // window holding a single point. The last point is the bucket still in
@@ -1622,15 +1626,27 @@ pub async fn ping_tasks(_: Admin, State(app): State<Shared>) -> Response {
 }
 
 pub async fn route_detail(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
-    match app.db.node(id) {
-        Ok(Some(_)) => {}
+    let node = match app.db.node(id) {
+        Ok(Some(node)) => node,
         Ok(None) => return no_such_node(),
         Err(e) => return fail(e),
-    }
-    let pending =
-        app.agents.read().unwrap_or_else(|e| e.into_inner()).get(&id).is_some_and(|a| a.route.pending());
-    match app.db.route_detail(id, pending) {
-        Ok(detail) => Json(detail).into_response(),
+    };
+    let (online, pending) = app
+        .agents
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .map_or((false, None), |a| (!a.tx.is_closed(), a.route.pending_id().map(str::to_owned)));
+    match app.db.route_detail(id, pending.is_some()) {
+        Ok(mut detail) => {
+            detail["can_retest"] = json!(
+                online
+                    && pending.is_none()
+                    && route::can_run(node.route_requested_at, Utc::now().timestamp(), true)
+            );
+            detail["pending_request_id"] = json!(pending);
+            Json(detail).into_response()
+        }
         Err(e) => fail(e),
     }
 }
@@ -1647,31 +1663,42 @@ fn request_route(app: &App, id: i64, admin: bool) -> Response {
     if !admin && (!app.public_page() || !app.db.public_retest()) {
         return answer(StatusCode::FORBIDDEN, "访客重测未开启");
     }
-    // Serialize admission with other requests, session replacement and the consumption of `queued`.
-    let mut agents = app.agents.write().unwrap_or_else(|e| e.into_inner());
     let node = match app.db.node(id) {
         Ok(Some(node)) if admin || node.public => node,
         Ok(_) => return no_such_node(),
         Err(e) => return fail(e),
     };
-    let Some(agent) = agents.get_mut(&id).filter(|a| !a.tx.is_closed()) else {
-        return answer(StatusCode::CONFLICT, "节点离线");
-    };
     let now = Utc::now().timestamp();
-    if agent.route.pending() || !route::can_run(node.route_requested_at, now, admin) {
-        return answer(StatusCode::TOO_MANY_REQUESTS, "节点重测冷却中");
+    let offline = || answer(StatusCode::CONFLICT, "节点离线");
+    let busy = || answer(StatusCode::TOO_MANY_REQUESTS, "节点重测冷却中");
+    let session = {
+        let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
+        let Some(agent) = agents.get(&id).filter(|a| !a.tx.is_closed()) else { return offline() };
+        if agent.route.pending() || !route::can_run(node.route_requested_at, now, admin) {
+            return busy();
+        }
+        agent.session
+    };
+    let request_id = random_token();
+    let enqueue = || {
+        let mut agents = app.agents.write().unwrap_or_else(|e| e.into_inner());
+        let Some(agent) = agents.get_mut(&id).filter(|a| a.session == session) else { return false };
+        if let Err(tokio::sync::mpsc::error::TrySendError::Closed(())) = agent.tx.try_send(()) {
+            return false;
+        }
+        agent.route.queued = true;
+        agent.route.request_id = Some(request_id.clone());
+        agent.route.requested = Some(std::time::Instant::now());
+        true
+    };
+    match app.db.mark_route_request(id, node.route_requested_at, now, admin, enqueue) {
+        Ok(route::Admission::Accepted) => {}
+        Ok(route::Admission::Busy) => return busy(),
+        Ok(route::Admission::Offline) => return offline(),
+        Err(e) => return fail(e),
     }
-    if let Err(tokio::sync::mpsc::error::TrySendError::Closed(())) = agent.tx.try_send(()) {
-        return answer(StatusCode::CONFLICT, "节点离线");
-    }
-    if let Err(e) = app.db.mark_route_request(id, now) {
-        return fail(e);
-    }
-    agent.route.queued = true;
-    agent.route.requested = Some(std::time::Instant::now());
-    drop(agents);
     invalidate_snapshot(app);
-    (StatusCode::ACCEPTED, Json(json!({"pending":true}))).into_response()
+    (StatusCode::ACCEPTED, Json(json!({"pending":true,"request_id":request_id}))).into_response()
 }
 
 /// As `reorder_nodes`. Nothing is pushed to the agents: the list they run is in
@@ -1749,6 +1776,11 @@ pub async fn save_ping_task(_: Admin, State(app): State<Shared>, Json(mut task):
     // connect.
     if !valid_target(&task.target) {
         return bad("目标要写成「主机:端口」，例如 1.1.1.1:443 或 [2606:4700:4700::1111]:443");
+    }
+    if let (Some(family), Ok(addr)) = (&task.family, task.target.parse::<std::net::SocketAddr>()) {
+        if addr.ip() != addr.ip().to_canonical() || addr.is_ipv6() != (family == "v6") {
+            return bad("目标地址与地址族不符");
+        }
     }
     // Refused rather than clamped, for the reason `setting_error` gives for
     // `retention_days`: the agent clamps this again on arrival, so an
@@ -2056,7 +2088,7 @@ pub async fn db_restore(
 /// when the client disconnects, as a proxy's read timeout does on a large
 /// restore, and shutdown drops it after `DRAIN`; a blocking task runs to the end
 /// either way, so the copy cannot complete without the cleanup that follows it.
-async fn restore(app: &Shared, source: &str) -> Result<(), anyhow::Error> {
+pub(crate) async fn restore(app: &Shared, source: &str) -> Result<(), anyhow::Error> {
     let (app, source) = (app.clone(), source.to_owned());
     tokio::task::spawn_blocking(move || {
         let outcome = app.db.check_backup(&source).and_then(|()| app.db.restore_from(&source));
@@ -2198,6 +2230,8 @@ pub async fn versions(_: Admin, State(app): State<Shared>) -> Json<Value> {
         // github.com is a supported deployment, not a fault to report.
         "hub_latest": latest.hub,
         "agent_latest": latest.agent,
+        "hub_repo": crate::HUB_REPO,
+        "agent_repo": crate::AGENT_REPO,
         // Whether the navigation marks an update. It governs the mark alone: the
         // lookup runs either way, so the update page still answers when opened.
         "notice": app.db.get("update_notice").as_deref() != Some("off"),
@@ -2582,7 +2616,20 @@ pub async fn settings(
         out.insert((*key).to_owned(), json!(app.db.get(key).unwrap_or_default()));
     }
     out.insert("route_public_retest".into(), json!(app.db.public_retest()));
-    out.insert("route_targets".into(), app.db.route_config().ok().map_or(Value::Null, |c| json!(c)));
+    match app.db.route_config() {
+        Ok(config) => {
+            out.insert("route_targets".into(), json!(config));
+            let overrides = app.db.get("route_target_overrides").or_else(|| app.db.get("route_targets"));
+            out.insert(
+                "route_target_overrides".into(),
+                overrides.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null),
+            );
+        }
+        Err(e) => {
+            out.insert("route_targets".into(), Value::Null);
+            out.insert("route_config_error".into(), json!(format!("回程设置无效，请恢复默认：{e}")));
+        }
+    }
     // The one readable key with a default that also rejects the empty string:
     // `setting_error` below refuses "" and `save_settings` writes nothing when any
     // key fails, so answering "" for a hub where this was never set would have
@@ -2692,14 +2739,7 @@ pub async fn save_settings(
     // caller receives a replacement rather than being logged out by it.
     let mut reissued = String::new();
     for (key, value) in map {
-        if key == "route_targets" {
-            continue;
-        }
-        if key == "route_public_retest" {
-            if let Err(e) = app.db.set(key, &value.to_string()) {
-                return fail(e);
-            }
-            invalidate_snapshot(&app);
+        if matches!(key.as_str(), "route_targets" | "route_public_retest") {
             continue;
         }
         let value = value.as_str().unwrap_or_default();
@@ -2721,11 +2761,14 @@ pub async fn save_settings(
             return fail(e);
         }
     }
-    if let Some(config) = config {
-        if let Err(e) = app.db.set_route_config(&config) {
+    let public = map.get("route_public_retest").and_then(Value::as_bool);
+    if config.is_some() || public.is_some() {
+        if let Err(e) = app.db.set_route_settings(config.as_ref().zip(map.get("route_targets")), public) {
             return fail(e);
         }
-        agent_ws::push_ping_tasks(&app, None);
+        if config.is_some() {
+            agent_ws::push_ping_tasks(&app, None);
+        }
         invalidate_snapshot(&app);
     }
     with_cookies(Json(json!({"ok": true})), [reissued])
@@ -3210,6 +3253,75 @@ mod tests {
             .unwrap()
     }
 
+    #[test]
+    fn failed_route_commit_never_publishes_a_run() {
+        let app = app();
+        let id = node(&app, "deferred", true);
+        let mut rx = connect(&app, id, Value::Null);
+        app.db.execute_for_test(
+            "CREATE TABLE invalid_ref(id INTEGER REFERENCES node(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER deny_commit AFTER UPDATE OF route_requested_at ON node
+             BEGIN INSERT INTO invalid_ref VALUES(-1); END;",
+        );
+        assert_eq!(request_route(&app, id, true).status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.db.node(id).unwrap().unwrap().route_requested_at, 0);
+        {
+            let agents = app.agents.read().unwrap();
+            let run = &agents[&id].route;
+            assert!(!run.queued && run.request_id.is_none() && run.requested.is_none());
+        }
+        app.db.execute_for_test("DROP TRIGGER deny_commit");
+        assert_eq!(request_route(&app, id, true).status(), StatusCode::ACCEPTED);
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_future_route_request_restarts_cooldown_across_reconnects() {
+        let app = app();
+        let id = node(&app, "rollback", true);
+        app.db.set_route_settings(None, Some(true)).unwrap();
+        let now = Utc::now().timestamp();
+        for future in [now + 1, i64::MAX] {
+            app.db.execute_for_test(&format!("UPDATE node SET route_requested_at={future}"));
+            for admin in [true, false] {
+                let mut rx = connect(&app, id, Value::Null);
+                assert_eq!(request_route(&app, id, admin).status(), StatusCode::TOO_MANY_REQUESTS);
+                assert!(rx.try_recv().is_err());
+                let corrected = app.db.node(id).unwrap().unwrap().route_requested_at;
+                assert!((now..=Utc::now().timestamp()).contains(&corrected));
+            }
+        }
+    }
+
+    #[test]
+    fn simultaneous_public_retests_only_enqueue_once() {
+        let app = app();
+        let id = node(&app, "shared", true);
+        let _receiver = connect(&app, id, Value::Null);
+        app.db.set_route_settings(None, Some(true)).unwrap();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let requests = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        request_route(&app, id, false).status()
+                    })
+                })
+                .collect::<Vec<_>>();
+            let mut accepted = 0;
+            for request in requests {
+                match request.join().unwrap() {
+                    StatusCode::ACCEPTED => accepted += 1,
+                    StatusCode::TOO_MANY_REQUESTS => {}
+                    status => panic!("unexpected status: {status}"),
+                }
+            }
+            assert_eq!(accepted, 1);
+        });
+    }
+
     #[tokio::test]
     async fn route_http_and_ws_keep_full_traces_private_and_apply_node_cooldowns() {
         use tower::ServiceExt;
@@ -3262,7 +3374,7 @@ mod tests {
             })
             .collect();
         let batch = route::Batch::parse(&json!({"tested_at":now,"results":results}).to_string()).unwrap();
-        app.db.save_routes(id, &config, &batch).unwrap();
+        app.db.save_routes(id, &config, &batch, || true).unwrap();
         app.db.set("route_public_retest", "true").unwrap();
         let view = &visible_nodes(&app, false).unwrap()[0];
         assert_eq!(view["tags"], json!(["线路机"]));
@@ -3293,7 +3405,19 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS
         );
         let _reconnected = connect(&app, id, Value::Null);
-        app.db.mark_route_request(id, now - 61).unwrap();
+        let requested = app.db.node(id).unwrap().unwrap().route_requested_at;
+        assert_eq!(
+            app.db.mark_route_request(id, requested, now - 61, true, || false).unwrap(),
+            route::Admission::Offline
+        );
+        assert_eq!(
+            app.db.mark_route_request(id, requested, now - 61, true, || true).unwrap(),
+            route::Admission::Accepted
+        );
+        assert_eq!(
+            app.db.mark_route_request(id, requested, now, true, || panic!("stale admission")).unwrap(),
+            route::Admission::Busy
+        );
         assert_eq!(
             request(Method::POST, &public_path, false).await.unwrap().status(),
             StatusCode::TOO_MANY_REQUESTS
@@ -3327,15 +3451,25 @@ mod tests {
             family: Some("v4".into()),
             ..Default::default()
         };
+        for target in ["1.1.1.1:443", "[::ffff:1.1.1.1]:443"] {
+            let conflict = PingTask { family: Some("v6".into()), target: target.into(), ..t.clone() };
+            assert_eq!(
+                save_ping_task(Admin, State(app.clone()), Json(conflict)).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
         let response = save_ping_task(Admin, State(app.clone()), Json(t)).await;
         assert_eq!(response.status(), StatusCode::OK);
         let task = app.db.ping_tasks().unwrap().remove(0);
         assert_eq!(task.carrier.as_deref(), Some("ct"));
         assert_eq!(task.family.as_deref(), Some("v4"));
-        let (names, meta) = app.db.ping_descriptors(ids[0]).unwrap();
+        assert_eq!(app.db.ping_tasks_for(ids[0]).unwrap()[0]["family"], "v4");
+        let db::PingHistory { probes: names, probe_meta: meta, .. } =
+            app.db.ping_records(ids[0], Span::minutes(0, 60)).unwrap();
         assert_eq!(names[task.id.to_string()], "福建电信");
         assert_eq!(meta[task.id.to_string()], json!({"carrier":"ct","family":"v4"}));
-        assert_eq!(app.db.ping_descriptors(ids[1]).unwrap(), (json!({}), json!({})));
+        let hidden = app.db.ping_records(ids[1], Span::minutes(0, 60)).unwrap();
+        assert_eq!((hidden.probes, hidden.probe_meta), (json!({}), json!({})));
     }
 
     #[tokio::test]
@@ -3365,7 +3499,8 @@ mod tests {
         );
         assert!(app.db.public_retest());
         assert_eq!(save(json!({"route_targets":null})).await.status(), StatusCode::OK);
-        assert_eq!(app.db.route_config().unwrap(), RouteConfig::default());
+        assert_eq!(app.db.route_config().unwrap().targets, RouteConfig::default().targets);
+        assert!(app.db.get("route_targets").is_none());
     }
 
     /// A chart request costs roughly the same whatever it spans. This path
@@ -3400,7 +3535,7 @@ mod tests {
                 assert_eq!(span.step % 3_600, 0, "{hours}h: an hourly row straddles two points");
             }
             let metrics = app.db.metrics(id, span).unwrap();
-            let (ping, _) = app.db.ping_records(id, span).unwrap();
+            let ping = app.db.ping_records(id, span).unwrap().ping;
             // Against the budget itself rather than whatever the step produced:
             // derived from the step, this would only demonstrate that division
             // works. One bucket of slack, as the window rarely divides evenly.
@@ -3485,7 +3620,8 @@ mod tests {
 
         // Keyed by task rather than index: the order is the panel's, which
         // `a_probe_chart_follows_the_panel_order` covers.
-        let (rows, window_loss) = app.db.ping_records(id, Span::minutes(base, 120)).unwrap();
+        let db::PingHistory { ping: rows, loss: window_loss, .. } =
+            app.db.ping_records(id, Span::minutes(base, 120)).unwrap();
         let probe = |task: i64| {
             rows.iter().find(|r| r["task_id"] == task).unwrap_or_else(|| panic!("no probe {task}"))
         };
@@ -3513,7 +3649,7 @@ mod tests {
         for i in 0..180 {
             app.db.insert_pings(wide, &[(wide_probe, wide_base + i, if i == 0 { -1 } else { 20 })]).unwrap();
         }
-        let (rows, _) = app.db.ping_records(wide, Span::minutes(wide_base, 180)).unwrap();
+        let rows = app.db.ping_records(wide, Span::minutes(wide_base, 180)).unwrap().ping;
         assert_eq!(rows.len(), 1, "the fixture has to be one bucket for this to mean anything");
         let row = &rows[0];
         assert_eq!(row["loss"], 1, "a bucket that lost one of 180 has not lost none");
@@ -3526,7 +3662,7 @@ mod tests {
         for (i, latency) in [10, 20, 50, 20, 20].into_iter().enumerate() {
             app.db.insert_pings(jitter, &[(jitter_probe, wide_base + i as i64, latency)]).unwrap();
         }
-        let row = &app.db.ping_records(jitter, Span::minutes(wide_base, 180)).unwrap().0[0];
+        let row = &app.db.ping_records(jitter, Span::minutes(wide_base, 180)).unwrap().ping[0];
         assert_eq!(row["latency"], 20, "the middle answer, not the mean of 24");
         assert_eq!(row["band"], json!([10, 50]));
 
@@ -3538,14 +3674,14 @@ mod tests {
         for (i, latency) in [40, 10, 30, 20].into_iter().enumerate() {
             app.db.insert_pings(even, &[(even_probe, wide_base + i as i64, latency)]).unwrap();
         }
-        assert_eq!(app.db.ping_records(even, Span::minutes(wide_base, 180)).unwrap().0[0]["latency"], 25);
+        assert_eq!(app.db.ping_records(even, Span::minutes(wide_base, 180)).unwrap().ping[0]["latency"], 25);
         // An odd count is its middle reading, with the ranks around it far apart.
         let odd = node(&app, "odd", true);
         let odd_probe = task(&app, vec![odd]);
         for (i, latency) in [20, 900, 30].into_iter().enumerate() {
             app.db.insert_pings(odd, &[(odd_probe, wide_base + i as i64, latency)]).unwrap();
         }
-        assert_eq!(app.db.ping_records(odd, Span::minutes(wide_base, 180)).unwrap().0[0]["latency"], 30);
+        assert_eq!(app.db.ping_records(odd, Span::minutes(wide_base, 180)).unwrap().ping[0]["latency"], 30);
 
         // Several buckets: each row is stamped with its own bucket's start.
         let grid = node(&app, "grid", true);
@@ -3555,7 +3691,7 @@ mod tests {
         for i in 0..3 {
             app.db.insert_pings(grid, &[(grid_probe, since + i * 180 + 7, 20)]).unwrap();
         }
-        let rows = app.db.ping_records(grid, Span::minutes(since, 180)).unwrap().0;
+        let rows = app.db.ping_records(grid, Span::minutes(since, 180)).unwrap().ping;
         let stamps: Vec<_> = rows.iter().map(|r| r["ts"].clone()).collect();
         assert_eq!(stamps, [since, since + 180, since + 360].map(|t| json!(t)));
     }
@@ -3581,7 +3717,8 @@ mod tests {
         }
         app.db.insert_pings(id, &[(probe, base + 60, -1)]).unwrap();
 
-        let (rows, loss) = app.db.ping_records(id, Span::minutes(base, 60)).unwrap();
+        let db::PingHistory { ping: rows, loss, .. } =
+            app.db.ping_records(id, Span::minutes(base, 60)).unwrap();
         let per_bucket: Vec<i64> = rows.iter().map(|r| r["loss"].as_i64().unwrap_or(0)).collect();
         assert_eq!(per_bucket, vec![0, 100], "the buckets are right about themselves");
 

@@ -571,6 +571,7 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
         const activeRouteNode = nodes.find((n) => n.id === routeNodeId)
         return activeRouteNode ? (
           <NodeRouteDialog
+            key={activeRouteNode.id}
             node={activeRouteNode}
             onClose={() => setRouteNodeId(null)}
             onRetested={refresh}

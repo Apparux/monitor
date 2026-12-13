@@ -125,7 +125,7 @@ function PingForm({ task, nodes, onClose, onSaved }: {
                   onPick={(key) => setForm({ ...form, carrier: key || null })}
                 />
               </Field>
-              <Field label="协议族" hint="区分 IPv4 / IPv6 行，留无则按名称是否含 V6 推断">
+              <Field label="协议族" hint="指定后只探测对应地址族；未指定时自动选择，展示按任务名匹配">
                 <Segments
                   label="协议族"
                   options={FAMILY_OPTIONS}

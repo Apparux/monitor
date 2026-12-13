@@ -429,8 +429,9 @@ fn spaced(last: &mut Option<Instant>, tick: Instant, spacing: Duration) -> bool 
 #[derive(Debug, Default)]
 struct Session {
     tag: u64,
+    db_epoch: u64,
     route_config: Option<RouteConfig>,
-    route_generation: u64,
+    tagged_routes: bool,
     route_barrier: Option<Vec<u8>>,
     last_route: Option<Instant>,
     last_hello: Option<Instant>,
@@ -515,7 +516,7 @@ impl Session {
             }
             next.insert(*task, *ts);
         }
-        app.db.insert_pings(node_id, &results)
+        app.db.insert_session_pings(self.db_epoch, node_id, &results)
     }
 }
 
@@ -547,10 +548,10 @@ struct Rpc<'a> {
 
 /// The node a request's bearer token belongs to, with the token, or the 401
 /// text. The same text whether the token is malformed or merely unknown.
-fn authenticate<'h>(app: &App, headers: &'h HeaderMap) -> Result<(i64, &'h str), &'static str> {
+fn authenticate<'h>(app: &App, headers: &'h HeaderMap) -> Result<(i64, &'h str, u64), &'static str> {
     let token = bearer(headers).ok_or("missing token")?;
-    match app.db.node_by_token(token) {
-        Ok(Some(id)) => Ok((id, token)),
+    match app.db.session_by_token(token) {
+        Ok(Some((id, epoch))) => Ok((id, token, epoch)),
         _ => Err("invalid token"),
     }
 }
@@ -562,7 +563,7 @@ pub async fn handler(
     upgrade: WebSocketUpgrade,
 ) -> Response {
     let (node_id, token) = match authenticate(&app, &headers) {
-        Ok((id, token)) => (id, token.to_owned()),
+        Ok((id, token, _)) => (id, token.to_owned()),
         Err(refusal) => return crate::api::answer(StatusCode::UNAUTHORIZED, refusal),
     };
     let ip = node_ip(&app, &headers, peer.ip()).to_string();
@@ -593,15 +594,15 @@ pub async fn echo(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let node_id = match authenticate(&app, &headers) {
-        Ok((id, _)) => id,
+    let (node_id, epoch) = match authenticate(&app, &headers) {
+        Ok((id, _, epoch)) => (id, epoch),
         Err(refusal) => return crate::api::answer(StatusCode::UNAUTHORIZED, refusal),
     };
     // A proxy that wrote nothing leaves the proxy's own address here, which
     // would replace an exit recorded earlier with one the panel never shows.
     let ip = node_ip(&app, &headers, peer.ip());
     if public(ip) {
-        if let Err(e) = app.db.set_ip_other(node_id, &ip.to_string()) {
+        if let Err(e) = app.db.set_ip_other(epoch, node_id, &ip.to_string()) {
             warn!("node {node_id}: storing the address seen in the other family failed: {e:#}");
         }
     }
@@ -619,12 +620,12 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
     // Online from the handshake rather than the first report: a panel reporting
     // otherwise for a whole interval would describe the hub's bookkeeping rather
     // than the machine.
-    let Some(tag) = tokio::task::block_in_place(|| enlist(&app, node_id, token, tx)) else {
+    let Some(mut session) = tokio::task::block_in_place(|| enlist(&app, node_id, token, tx)) else {
         return Ok(());
     };
     info!("node {node_id} connected from {ip}");
 
-    let mut session = Session { tag, ..Session::default() };
+    let tag = session.tag;
     // Every exit, an error included, passes through `release` and `close` below.
     // One returning past them would leave the node listed online with its
     // metrics frozen until the agent reconnected, and never if it does not.
@@ -643,23 +644,41 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
         // whatever the agent has learnt by then.
         socket.send(Message::Text(capabilities_message().into())).await?;
         send_tasks(&app, node_id, &mut socket, &mut tasks_failing).await?;
-        let config = blocking(|| app.db.route_config())?;
-        socket.send(Message::Text(config.frame().into())).await?;
-        session.route_config = Some(config);
+        let mut barrier_deadline = tokio::time::Instant::now();
+        if let Ok(config) = blocking(|| app.db.route_config()) {
+            socket.send(Message::Text(config.frame().into())).await?;
+            session.route_config = Some(config);
+        }
 
         loop {
             tokio::select! {
+                _ = tokio::time::sleep_until(barrier_deadline), if session.route_barrier.is_some() => {
+                    break Err(anyhow::anyhow!("legacy route configuration not acknowledged"));
+                }
                 resend = rx.recv() => match resend {
                     Some(()) => {
-                        let config = blocking(|| app.db.route_config())?;
-                        if session.route_config.as_ref() != Some(&config) || take_route_run(&app, node_id, tag) {
-                            socket.send(Message::Text(config.frame().into())).await?;
-                            session.route_generation += 1;
-                            let barrier = session.route_generation.to_be_bytes().to_vec();
-                            // Reissuing even identical targets cancels the previous batch. Results it sent
-                            // before the reset precede this pong and cannot complete the requested run.
-                            socket.send(Message::Ping(barrier.clone().into())).await?;
-                            session.route_barrier = Some(barrier);
+                        if let Ok(config) = blocking(|| app.db.route_config()) {
+                            let changed = session.route_config.as_ref() != Some(&config);
+                            let request_id = take_route_run(&app, node_id, tag, changed);
+                            if changed {
+                                socket.send(Message::Text(config.frame().into())).await?;
+                                session.last_route = None;
+                                // Only legacy, untagged batches need a transport fence after a target change.
+                                if !session.tagged_routes && session.route_config.is_some() {
+                                    let barrier = rand::random::<[u8; 8]>().to_vec();
+                                    socket.send(Message::Ping(barrier.clone().into())).await?;
+                                    session.route_barrier = Some(barrier);
+                                    barrier_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                                }
+                            }
+                            if let Some(id) = request_id {
+                                let run = json!({"method":"route.run", "params":{"generation":config.generation, "request_id":id}});
+                                socket.send(Message::Text(run.to_string().into())).await?;
+                                // 1.4.1 only accepts empty params. A generation-aware agent ignores them.
+                                if !session.tagged_routes {
+                                    socket.send(Message::Text(r#"{"method":"route.run","params":{}}"#.into())).await?;
+                                }
+                            }
                             session.route_config = Some(config);
                         }
                         send_tasks(&app, node_id, &mut socket, &mut tasks_failing).await?;
@@ -677,7 +696,7 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
                         break Err(anyhow::anyhow!("silent for {}s", quiet.as_secs()));
                     }
                     if let Some(facts) = session.held_hello_due(Instant::now()) {
-                        match tokio::task::block_in_place(|| save_facts(&app, node_id, &ip, &facts)) {
+                        match tokio::task::block_in_place(|| save_facts(&app, session.db_epoch, node_id, &ip, &facts)) {
                             Ok(Some(source)) => owed = Some(source),
                             Ok(None) => {}
                             Err(e) => session.complain(node_id, format_args!("storing held facts failed: {e:#}")),
@@ -685,7 +704,7 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
                     }
                     if let Some(source) = &owed {
                         match tokio::task::block_in_place(|| app.db.country_owed(node_id, source)) {
-                            Ok(true) => locate(app.clone(), node_id, source.clone()),
+                            Ok(true) => locate(app.clone(), session.db_epoch, node_id, source.clone()),
                             Ok(false) => owed = None,
                             Err(e) => debug!("node {node_id}: country check failed: {e:#}"),
                         }
@@ -704,7 +723,7 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
                         let arrival = Arrival::now();
                         match dispatch(&app, node_id, &ip, &text, &mut session, arrival) {
                             Ok(Some(source)) => {
-                                locate(app.clone(), node_id, source.clone());
+                                locate(app.clone(), session.db_epoch, node_id, source.clone());
                                 owed = Some(source);
                             }
                             Ok(None) => {}
@@ -714,9 +733,6 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
                     Some(Ok(Message::Close(_))) | None => break Ok(()),
                     Some(Ok(Message::Pong(bytes))) if session.route_barrier.as_deref() == Some(bytes.as_ref()) => {
                         session.route_barrier = None;
-                        session.last_route = None;
-                        take_route_run(&app, node_id, tag);
-                        socket.send(Message::Text(ROUTE_RUN.into())).await?;
                     }
                     Some(Ok(_)) => {}
                     Some(Err(e)) => break Err(e.into()),
@@ -735,14 +751,19 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
     outcome
 }
 
-const ROUTE_RUN: &str = r#"{"method":"route.run","params":{}}"#;
-
-fn take_route_run(app: &App, node_id: i64, tag: u64) -> bool {
+fn take_route_run(app: &App, node_id: i64, tag: u64, changed: bool) -> Option<String> {
     let mut agents = app.agents.write().unwrap_or_else(|e| e.into_inner());
-    agents.get_mut(&node_id).filter(|a| a.session == tag).is_some_and(|a| std::mem::take(&mut a.route.queued))
+    let agent = agents.get_mut(&node_id).filter(|a| a.session == tag)?;
+    if !std::mem::take(&mut agent.route.queued) {
+        if changed {
+            agent.route = Run::default();
+        }
+        return None;
+    }
+    agent.route.pending_id().map(str::to_owned)
 }
 
-/// Installs a session as the node's connection and returns its tag, or None,
+/// Installs a session bound to the database that admitted it, or returns None,
 /// with nothing left installed, when `token` no longer belongs to the node.
 ///
 /// The token was checked before the upgrade. A reissue or a delete writes the
@@ -753,11 +774,13 @@ fn take_route_run(app: &App, node_id: i64, tag: u64) -> bool {
 /// not put back on a refusal: it may have ended meanwhile, its teardown finding
 /// this entry and leaving it, and put back it would show the node online with
 /// nothing behind it.
-fn enlist(app: &App, node_id: i64, token: &str, tx: mpsc::Sender<()>) -> Option<u64> {
+fn enlist(app: &App, node_id: i64, token: &str, tx: mpsc::Sender<()>) -> Option<Session> {
     let tag = SESSION.fetch_add(1, Ordering::Relaxed);
     app.agents.write().unwrap_or_else(|e| e.into_inner()).insert(node_id, Agent::new(tag, tx));
-    match app.db.node_by_token(token) {
-        Ok(Some(id)) if id == node_id => return Some(tag),
+    match app.db.session_by_token(token) {
+        Ok(Some((id, db_epoch))) if id == node_id => {
+            return Some(Session { tag, db_epoch, ..Session::default() })
+        }
         Ok(_) => info!(
             "node {node_id}: refused a session whose token was reissued or node deleted during the handshake"
         ),
@@ -799,9 +822,11 @@ fn close(app: &App, node_id: i64, ended: Option<&Agent>, session: &mut Session) 
         warn!("node {node_id}: filing its last probe results failed: {e:#}");
     }
     let Some(agent) = ended else { return };
-    book_held(app, Some(node_id));
+    book_held(app, Some((node_id, session.db_epoch)));
     if agent.last_seen > 0 {
-        if let Err(e) = app.db.touch_seen(node_id, agent.last_seen, &agent.metrics_json()) {
+        if let Err(e) =
+            app.db.touch_session_seen(session.db_epoch, node_id, agent.last_seen, &agent.metrics_json())
+        {
             warn!("node {node_id}: recording when it was last seen failed: {e:#}");
         }
     }
@@ -857,26 +882,43 @@ fn dispatch(
         }
     }
     match &*rpc.method {
-        "route.result" if session.route_barrier.is_none() => {
+        "route.result" => {
             let Some(config) = &session.route_config else { return Ok(None) };
             let batch = RouteBatch::parse(params)?;
-            if !spaced(&mut session.last_route, arrival.tick, REPORT_SPACING) {
+            match batch.generation {
+                Some(generation) if generation == config.generation => {
+                    session.tagged_routes = true;
+                    session.route_barrier = None;
+                }
+                None if !session.tagged_routes
+                    && session.route_barrier.is_none()
+                    && batch.request_id.is_none() => {}
+                _ => return Ok(None),
+            }
+            if batch.request_id.is_none() && !spaced(&mut session.last_route, arrival.tick, REPORT_SPACING) {
                 return Ok(None);
             }
-            let changed = blocking(|| -> Result<bool> {
-                let mut agents = app.agents.write().unwrap_or_else(|e| e.into_inner());
-                let Some(agent) = agents.get_mut(&node_id).filter(|a| a.session == session.tag) else {
-                    return Ok(false);
-                };
-                let stored = app.db.save_routes(node_id, config, &batch)?;
-                if stored && !agent.route.queued {
-                    agent.route.requested = None;
-                }
-                Ok(stored)
-            })?;
-            if changed {
-                crate::api::invalidate_snapshot(app);
+            let current = |agent: &Agent| {
+                agent.session == session.tag
+                    && batch
+                        .request_id
+                        .as_deref()
+                        .is_none_or(|id| !agent.route.queued && agent.route.pending_id() == Some(id))
+            };
+            let active = || {
+                app.db.epoch() == session.db_epoch
+                    && app.agents.read().unwrap_or_else(|e| e.into_inner()).get(&node_id).is_some_and(current)
+            };
+            if !active() || !blocking(|| app.db.save_routes(node_id, config, &batch, active))? {
+                return Ok(None);
             }
+            if batch.request_id.is_some() {
+                let mut agents = app.agents.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(agent) = agents.get_mut(&node_id).filter(|a| current(a)) {
+                    agent.route = Run::default();
+                }
+            }
+            crate::api::invalidate_snapshot(app);
         }
         "hello" if !session.admit_hello(arrival.tick) => {
             debug!("node {node_id}: a hello within {HELLO_SPACING:?} of the last was held");
@@ -885,7 +927,7 @@ fn dispatch(
         "hello" => {
             session.held_hello = None;
             let facts = value()?;
-            return blocking(|| save_facts(app, node_id, ip, &facts));
+            return blocking(|| save_facts(app, session.db_epoch, node_id, ip, &facts));
         }
         // Dropped quietly: two reports the network bunched are how an honest
         // agent trips this.
@@ -894,7 +936,7 @@ fn dispatch(
         }
         "report" => {
             if let Some(parsed) = parsed {
-                report(app, node_id, parsed?, arrival)?;
+                report(app, node_id, session, parsed?, arrival)?;
             }
         }
         "ping.result" if !session.admit_result(arrival.tick) => session.complain(
@@ -924,10 +966,16 @@ fn dispatch(
 
 /// Stores a hello's facts and returns the address a country lookup is now owed
 /// for, if any.
-fn save_facts(app: &App, node_id: i64, ip: &str, facts: &serde_json::Value) -> Result<Option<String>> {
+fn save_facts(
+    app: &App,
+    db_epoch: u64,
+    node_id: i64,
+    ip: &str,
+    facts: &serde_json::Value,
+) -> Result<Option<String>> {
     let field = |k: &str| facts.get(k).and_then(|v| v.as_str()).unwrap_or("");
     let source = country_source(ip, field("ipv4"), field("ipv6")).map_or_else(String::new, |a| a.to_string());
-    Ok(app.db.save_facts(node_id, facts, ip, &source)?.then_some(source))
+    Ok(app.db.save_session_facts(db_epoch, node_id, facts, ip, &source)?.then_some(source))
 }
 
 /// Globally routable. Excluded on the v4 side: RFC 1918, CGNAT (100.64/10),
@@ -987,7 +1035,7 @@ fn country_source(ip: &str, ipv4: &str, ipv6: &str) -> Option<IpAddr> {
 /// recorded. The cost is that a node genuinely changing address within the hour
 /// acquires its badge when the hour is up, and an empty column is already a
 /// permitted state. Returning to the last address answered before the current
-/// one is not a change: `Db::save_facts` restores that answer without asking.
+/// one is not a change: `Db::save_session_facts` restores that answer without asking.
 static ASKED: OnceLock<Mutex<HashMap<i64, Option<Instant>>>> = OnceLock::new();
 const LOCATE_RETRY: Duration = Duration::from_secs(3_600);
 
@@ -1001,7 +1049,7 @@ const LOCATE_RETRY: Duration = Duration::from_secs(3_600);
 ///
 /// ponytail: no backoff beyond that one window, and the record is per process. A
 /// hub restart reopens the gate for every node still owed a country.
-fn locate(app: Shared, node_id: i64, source: String) {
+fn locate(app: Shared, db_epoch: u64, node_id: i64, source: String) {
     let mut asked = ASKED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     if !spaced(asked.entry(node_id).or_default(), Instant::now(), LOCATE_RETRY) {
         return;
@@ -1020,7 +1068,7 @@ fn locate(app: Shared, node_id: i64, source: String) {
         let Some(cc) = country_code(&body) else {
             return debug!("node {node_id}: {source} resolved to no country");
         };
-        if let Err(e) = app.db.set_country(node_id, &cc, &source) {
+        if let Err(e) = app.db.set_session_country(db_epoch, node_id, &cc, &source) {
             warn!("node {node_id}: storing country {cc} failed: {e:#}");
         }
     });
@@ -1074,6 +1122,7 @@ fn check_contract(node_id: i64, metrics: &Report) {
 /// the hub received them.
 #[derive(Debug)]
 pub struct Reading {
+    db_epoch: u64,
     /// The agent's `boot_id`: comparable readings share it.
     epoch: String,
     counters: (i64, i64),
@@ -1088,6 +1137,18 @@ pub struct Reading {
 }
 
 impl Reading {
+    fn book(&self, app: &App, node_id: i64) -> Result<Option<i64>> {
+        let traffic = app.db.accumulate_session(
+            self.db_epoch,
+            node_id,
+            &self.epoch,
+            self.counters,
+            self.arrival.at,
+            self.booted,
+        )?;
+        Ok(traffic.map(|t| t.next_reset))
+    }
+
     /// Whether `next` continues this reading's span. A new epoch or a counter
     /// that moved backwards leaves nothing to subtract.
     fn continued_by(&self, next: &Reading) -> bool {
@@ -1126,28 +1187,34 @@ impl Reading {
 /// ponytail: one lock for every node, held across a booking, so a report waits
 /// while another node's booking waits on the database. Per-node locks if a slow
 /// query ever holds reports up behind one.
-fn file(app: &App, node_id: i64, reading: Reading) -> Result<()> {
-    let book = |r: &Reading| {
-        blocking(|| app.db.accumulate(node_id, &r.epoch, r.counters, r.arrival.at, r.booted))
-            .map(|t| t.next_reset)
-    };
+fn file(app: &App, node_id: i64, tag: u64, reading: Reading) -> Result<()> {
     let mut held = held(app);
+    // A report can wait behind another booking until after a restore or reconnect.
+    // Release the agents lock before waiting for the SQLite writer.
+    let current =
+        app.agents.read().unwrap_or_else(|e| e.into_inner()).get(&node_id).is_some_and(|a| a.session == tag);
+    if !current || reading.db_epoch != app.db.epoch() {
+        return Ok(());
+    }
+    let previous = held.get(&node_id).filter(|last| last.db_epoch == reading.db_epoch);
     // Whether the held reading, then this one, is booked.
-    let (book_last, book_this) = match held.get(&node_id) {
+    let (book_last, book_this) = match previous {
         None => (false, true),
         Some(last) if !last.continued_by(&reading) => (!last.booked, true),
         Some(last) if last.arrival.minute() != reading.arrival.minute() => (!last.booked, last.booked),
         Some(last) if reading.arrival.at.timestamp() >= last.reset => (!last.booked, false),
         Some(_) => (false, false),
     };
-    let mut reset = held.get(&node_id).map_or(i64::MAX, |last| last.reset);
+    let mut reset = Some(previous.map_or(i64::MAX, |last| last.reset));
     if book_last {
-        reset = book(&held[&node_id])?;
+        reset = blocking(|| held[&node_id].book(app, node_id))?;
     }
     if book_this {
-        reset = book(&reading)?;
+        reset = blocking(|| reading.book(app, node_id))?;
     }
-    held.insert(node_id, Reading { booked: book_this, reset, ..reading });
+    if let Some(reset) = reset {
+        held.insert(node_id, Reading { booked: book_this, reset, ..reading });
+    }
     Ok(())
 }
 
@@ -1168,17 +1235,19 @@ fn held(app: &App) -> std::sync::MutexGuard<'_, HashMap<i64, Reading>> {
 /// Books held readings not yet booked: one node's as its session ends, every
 /// node's as the hub stops. Otherwise a node that reboots before reporting again
 /// takes the bytes since its last booking with it.
-pub fn book_held(app: &App, node: Option<i64>) {
+pub fn book_held(app: &App, node: Option<(i64, u64)>) {
     let mut held = held(app);
-    for (id, reading) in held.iter_mut().filter(|(id, r)| !r.booked && node.is_none_or(|n| n == **id)) {
-        match app.db.accumulate(*id, &reading.epoch, reading.counters, reading.arrival.at, reading.booted) {
-            Ok(_) => reading.booked = true,
+    for (id, reading) in
+        held.iter_mut().filter(|(id, r)| !r.booked && node.is_none_or(|n| n == (**id, r.db_epoch)))
+    {
+        match reading.book(app, *id) {
+            Ok(reset) => reading.booked = reset.is_some(),
             Err(e) => warn!("node {id}: booking its last reading failed: {e:#}"),
         }
     }
 }
 
-fn report(app: &App, node_id: i64, metrics: Report, arrival: Arrival) -> Result<()> {
+fn report(app: &App, node_id: i64, session: &Session, metrics: Report, arrival: Arrival) -> Result<()> {
     // Missing fields remain compatible with older agents, while malformed values
     // must not become a live frame that can crash a browser. Counter validation
     // is separate: a missing or null kernel reading must not alter its
@@ -1207,19 +1276,27 @@ fn report(app: &App, node_id: i64, metrics: Report, arrival: Arrival) -> Result<
             // no boot time: taken as one, every epoch change would book.
             let uptime = counter(&metrics.uptime).filter(|up| *up > 0);
             let booted = uptime.map(|up| arrival.at.timestamp() - up);
-            Reading { epoch: epoch.to_owned(), counters, arrival, booted, booked: false, reset: i64::MAX }
+            Reading {
+                db_epoch: session.db_epoch,
+                epoch: epoch.to_owned(),
+                counters,
+                arrival,
+                booted,
+                booked: false,
+                reset: i64::MAX,
+            }
         });
     let span = reading.as_ref().map(|r| (r.epoch.clone(), r.counters));
     if let Some(reading) = reading {
-        file(app, node_id, reading)?;
+        file(app, node_id, session.tag, reading)?;
     }
 
     let minute = arrival.minute();
     let mut agents = app.agents.write().unwrap_or_else(|e| e.into_inner());
-    // Absence means the session was retired mid-flight: the panel rotated the
-    // token, or the socket is unwinding. The reading above remains filed; there
-    // is simply no longer a session to attribute the rest to.
-    let Some(entry) = agents.get_mut(&node_id) else { return Ok(()) };
+    let entry = match agents.get_mut(&node_id) {
+        Some(agent) if agent.session == session.tag && app.db.epoch() == session.db_epoch => agent,
+        _ => return Ok(()),
+    };
     let first = entry.last_seen == 0;
     if first {
         check_contract(node_id, &metrics);
@@ -1270,10 +1347,10 @@ fn report(app: &App, node_id: i64, metrics: Report, arrival: Arrival) -> Result<
     drop(agents);
 
     if let Some(row) = &row {
-        blocking(|| app.db.insert_metric(node_id, minute * 60, row))?;
+        blocking(|| app.db.insert_session_metric(session.db_epoch, node_id, minute * 60, row))?;
     }
     if let Some(seen) = &seen {
-        blocking(|| app.db.touch_seen(node_id, arrival.at.timestamp(), seen))?;
+        blocking(|| app.db.touch_session_seen(session.db_epoch, node_id, arrival.at.timestamp(), seen))?;
     }
     Ok(())
 }
@@ -1362,8 +1439,8 @@ mod tests {
     fn route_results_are_atomic_private_and_bound_to_the_session_targets() {
         let app = app();
         let (id, _receiver) = connect(&app);
-        let config = RouteConfig::default();
-        let mut session = Session { tag: 1, route_config: Some(config.clone()), ..Session::default() };
+        let config = app.db.route_config().unwrap();
+        let mut session = Session { route_config: Some(config.clone()), ..Session::default() };
         let frame = |ts, results: &serde_json::Value| {
             json!({"method":"route.result","params":{"tested_at":ts,"results":results}}).to_string()
         };
@@ -1394,7 +1471,7 @@ mod tests {
         invalid[0]["route"] = json!("10.1.2.3");
         assert!(send_route(&mut session, 3, 200, &invalid).is_err());
         send_route(&mut session, 4, 99, &valid).unwrap();
-        assert_eq!(app.db.route_detail(id, false).unwrap(), detail);
+        assert_eq!(app.db.route_detail(id, false).unwrap()["tested_at"], 99);
         let public = serde_json::to_value(&app.db.route_summaries().unwrap()[&id]).unwrap();
         assert_eq!(public["v4"]["ct"], json!({"route":"CN2 GIA","inferred":true}));
         assert_eq!(public["v4"]["cm"], json!({"route":null,"inferred":false}));
@@ -1402,13 +1479,34 @@ mod tests {
         for private in ["59.43.1.9", "hops", "error", "no_ipv6"] {
             assert!(!public.to_string().contains(private));
         }
+        let tagged = |id: Option<&str>, ts: i64| {
+            json!({"method":"route.result","params":{
+                "tested_at":ts, "results":valid, "generation":config.generation, "request_id":id
+            }})
+            .to_string()
+        };
+        app.agents.write().unwrap().get_mut(&id).unwrap().route =
+            Run { requested: Some(Instant::now()), queued: false, request_id: Some("expected".into()) };
+        send(&app, id, &mut session, 5, &tagged(None, i64::MAX)).unwrap();
+        assert!(app.db.route_summaries().unwrap()[&id].tested_at <= Utc::now().timestamp());
+        send(&app, id, &mut session, 5, &tagged(Some("stale"), 100)).unwrap();
+        assert!(app.agents.read().unwrap()[&id].route.pending());
+        send(&app, id, &mut session, 5, &tagged(Some("expected"), 100)).unwrap();
+        assert!(!app.agents.read().unwrap()[&id].route.pending());
+        let detail = app.db.route_detail(id, false).unwrap();
+        assert_eq!(detail["completed_request_id"], "expected");
+        assert_eq!(detail["tested_at"], 100);
+        send(&app, id, &mut session, 6, &tagged(None, 101)).unwrap();
+        assert_eq!(app.db.route_detail(id, false).unwrap()["completed_request_id"], "expected");
         let changed = RouteConfig { region: "上海".into(), ..config };
-        app.db.set_route_config(&changed).unwrap();
-        send_route(&mut session, 5, 200, &valid).unwrap();
+        app.db.set_route_settings(Some((&changed, &json!(changed))), None).unwrap();
+        app.db.set_route_settings(Some((&RouteConfig::default(), &serde_json::Value::Null)), None).unwrap();
+        send(&app, id, &mut session, 7, &tagged(None, 102)).unwrap();
         assert!(app.db.route_summaries().unwrap().is_empty());
-        session.route_config = Some(changed);
+        session.route_config = Some(app.db.route_config().unwrap());
         session.tag = 2;
-        send_route(&mut session, 6, 201, &valid).unwrap();
+        session.tagged_routes = false;
+        send_route(&mut session, 7, 201, &valid).unwrap();
         assert!(app.db.route_summaries().unwrap().is_empty());
     }
 
@@ -1422,7 +1520,10 @@ mod tests {
             h.insert("authorization", value.parse().unwrap());
             h
         };
-        assert_eq!(authenticate(&app, &with(&format!("Bearer {token}"))).ok(), Some((id, token.as_str())));
+        assert_eq!(
+            authenticate(&app, &with(&format!("Bearer {token}"))).ok(),
+            Some((id, token.as_str(), app.db.epoch()))
+        );
         for refused in [HeaderMap::new(), with("Bearer nope"), with("Basic abc")] {
             assert!(authenticate(&app, &refused).is_err());
         }
@@ -1457,7 +1558,7 @@ mod tests {
     fn connect(app: &App) -> (i64, mpsc::Receiver<()>) {
         let id = node(app);
         let (tx, rx) = mpsc::channel(4);
-        app.agents.write().unwrap().insert(id, Agent::new(1, tx));
+        app.agents.write().unwrap().insert(id, Agent::new(Session::default().tag, tx));
         (id, rx)
     }
 
@@ -1485,7 +1586,7 @@ mod tests {
     /// [`report`] given a report written as JSON, failing where `dispatch` would
     /// on one that does not parse.
     fn report_value(app: &App, id: i64, params: serde_json::Value, arrival: Arrival) -> Result<()> {
-        report(app, id, Report::parse(&params.to_string())?, arrival)
+        report(app, id, &Session::default(), Report::parse(&params.to_string())?, arrival)
     }
 
     fn report_json(boot: &str, rx: i64, tx: i64) -> String {
@@ -1519,7 +1620,7 @@ mod tests {
             .db
             .ping_records(id, Span::minutes(0, 60))
             .unwrap()
-            .0
+            .ping
             .iter()
             .map(|r| (r["task_id"].as_i64().unwrap(), r["latency"].as_i64().unwrap()))
             .collect();
@@ -1829,7 +1930,10 @@ mod tests {
                           "params": {"boot_id": "boot-a", "cpu": 99.0, "net_rx_total": 9_000,
                                      "net_tx_total": 4_500}})
         .to_string();
-        send(&app, id, &mut Session::default(), 70, &loud).unwrap();
+        send(&app, id, &mut Session { tag: 2, ..Default::default() }, 70, &loud).unwrap();
+        send(&app, id, &mut session, 75, &report_json("boot-a", 10_000, 5_000)).unwrap();
+        assert_eq!(app.agents.read().unwrap()[&id].metrics_json()["cpu"], 99.0);
+        assert_eq!(held(&app)[&id].counters, (9_000, 4_500));
         assert_eq!(
             app.db.metrics(id, Span::minutes(0, 60)).unwrap(),
             before,
@@ -1854,7 +1958,8 @@ mod tests {
 
     fn holding_back_matches_booking_every_reading(reset_time: u32) {
         let app = app();
-        let (held, every) = (node(&app), node(&app));
+        let (held, _rx) = connect(&app);
+        let every = node(&app);
         let patch = NodePatch { traffic_reset_time: Some(reset_time), ..Default::default() };
         assert!(app.db.update_nodes(&[held, every], &patch).unwrap());
         let mut readings: Vec<(u64, &str, i64, i64)> = Vec::new();
@@ -1882,7 +1987,9 @@ mod tests {
             file(
                 &app,
                 held,
+                Session::default().tag,
                 Reading {
+                    db_epoch: app.db.epoch(),
                     epoch: epoch.into(),
                     counters: (rx, tx),
                     arrival,
@@ -1894,7 +2001,7 @@ mod tests {
             .unwrap();
             app.db.accumulate(every, epoch, (rx, tx), arrival.at, None).unwrap();
         }
-        book_held(&app, Some(held));
+        book_held(&app, Some((held, app.db.epoch())));
 
         let (kept, booked) = (app.db.stored_traffic(held), app.db.stored_traffic(every));
         assert_eq!(kept, booked, "reset at {reset_time} s");
@@ -1935,7 +2042,7 @@ mod tests {
         assert_eq!(total_rx(&app, id), 0);
         assert!(results(&app, id).is_empty(), "results wait for the minute to turn");
 
-        let agent = release(&app, id, 1).expect("the session is still the node's");
+        let agent = release(&app, id, session.tag).expect("the session is still the node's");
         close(&app, id, Some(&agent), &mut session);
         assert_eq!(total_rx(&app, id), 3_000, "the held reading is booked");
         assert_eq!(results(&app, id), vec![(task, 42)], "the gathered results are filed");
@@ -1964,7 +2071,7 @@ mod tests {
 
         let (tx, _rx) = mpsc::channel(4);
         app.agents.write().unwrap().insert(id, Agent::new(2, tx));
-        let ended = release(&app, id, 1);
+        let ended = release(&app, id, session.tag);
         assert!(ended.is_none(), "the reconnect holds the node");
         close(&app, id, ended.as_ref(), &mut session);
         assert_eq!(results(&app, id), vec![(task, 42)], "no other connection received them");
@@ -1977,12 +2084,129 @@ mod tests {
         assert_eq!(results(&app, id), vec![(task, 42)]);
     }
 
+    fn database_with_probe(dir: &crate::TempDir, family: &str, token: &str) -> Db {
+        let db = Db::open(dir.0.join(family).to_str().unwrap()).unwrap();
+        let node = db.create_node(&Node { name: family.into(), ..Default::default() }, token).unwrap();
+        let task = PingTask {
+            name: "probe".into(),
+            target: "localhost:80".into(),
+            interval: 60,
+            family: Some(family.into()),
+            nodes: vec![node],
+            ..Default::default()
+        };
+        assert_eq!((node, db.save_ping_task(&task).unwrap()), (1, 1));
+        db
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restored_database_rejects_old_minute_and_close_buffers_after_reconnect() {
+        let dir = crate::TempDir::new("ping-restore");
+        let create = |family| database_with_probe(&dir, family, "shared");
+        let backup = dir.0.join("backup.db");
+        let backup = backup.to_str().unwrap();
+        create("v6").backup_into(backup).unwrap();
+        let app = std::sync::Arc::new(App::for_test(create("v4")));
+        let connect = || {
+            let (tx, rx) = mpsc::channel(1);
+            (enlist(&app, 1, "shared", tx).unwrap(), rx)
+        };
+        let (mut old_minute, _minute_rx) = connect();
+        send(&app, 1, &mut old_minute, 0, &result_json(1, 22)).unwrap();
+        let (mut old, _old_rx) = connect();
+        send(&app, 1, &mut old, 0, &result_json(1, 21)).unwrap();
+        assert_eq!(old.results.len(), 1);
+        crate::api::restore(&app, backup).await.unwrap();
+        assert!(app.agents.read().unwrap().is_empty());
+        let (mut fresh, _fresh_rx) = connect();
+        assert_eq!(app.db.ping_records(1, Span::minutes(0, 60)).unwrap().probe_meta["1"]["family"], "v6");
+        let ended = release(&app, 1, old.tag);
+        assert!(ended.is_none());
+        close(&app, 1, ended.as_ref(), &mut old);
+        assert!(results(&app, 1).is_empty());
+        send(&app, 1, &mut old_minute, 60, r#"{"method":"whatever"}"#).unwrap();
+        assert!(old_minute.results.is_empty());
+        assert!(results(&app, 1).is_empty());
+
+        send(&app, 1, &mut fresh, 120, &result_json(1, 31)).unwrap();
+        let _next = connect();
+        close(&app, 1, None, &mut fresh);
+        assert_eq!(results(&app, 1), [(1, 31)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restore_between_release_and_close_discards_the_ended_agent() {
+        let dir = crate::TempDir::new("close-restore");
+        let backup = dir.0.join("backup.db");
+        let backup = backup.to_str().unwrap();
+        database_with_probe(&dir, "v6", "new").backup_into(backup).unwrap();
+        let app = std::sync::Arc::new(App::for_test(database_with_probe(&dir, "v4", "old")));
+        let mut old = enlist(&app, 1, "old", mpsc::channel(1).0).unwrap();
+        send(&app, 1, &mut old, 0, &result_json(1, 21)).unwrap();
+        send(&app, 1, &mut old, 1, r#"{"method":"report","params":{"cpu":91,"mem_total":10101}}"#).unwrap();
+        let ended = release(&app, 1, old.tag).unwrap();
+        assert_eq!(ended.metrics_json()["mem_total"], 10101);
+        assert_eq!(ended.last_seen, at(1).at.timestamp());
+        crate::api::restore(&app, backup).await.unwrap();
+        close(&app, 1, Some(&ended), &mut old);
+        app.db.commit_batch();
+        let restored = app.db.node(1).unwrap().unwrap();
+        assert_eq!((restored.last_seen, restored.mem_total), (0, 0));
+        assert!(results(&app, 1).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn old_frames_and_delayed_writes_cannot_reach_a_restored_node() {
+        let dir = crate::TempDir::new("frame-restore");
+        let backup = dir.0.join("backup.db");
+        let backup = backup.to_str().unwrap();
+        database_with_probe(&dir, "v6", "new").backup_into(backup).unwrap();
+        let app = std::sync::Arc::new(App::for_test(database_with_probe(&dir, "v4", "old")));
+        let mut old = enlist(&app, 1, "old", mpsc::channel(1).0).unwrap();
+        crate::api::restore(&app, backup).await.unwrap();
+        let mut fresh = enlist(&app, 1, "new", mpsc::channel(1).0).unwrap();
+        assert_ne!(old.db_epoch, fresh.db_epoch);
+        send(&app, 1, &mut fresh, 0, &report_json("boot", 100, 10)).unwrap();
+        send(&app, 1, &mut fresh, 1, &report_json("boot", 150, 20)).unwrap();
+        let before = app.db.node(1).unwrap().unwrap();
+        let hello = json!({"method":"hello", "params":{"hostname":"retired-v4", "ipv4":"198.51.100.9"}});
+        let late =
+            json!({"cpu":91.0, "mem_total":10101, "boot_id":"boot", "net_rx_total":900, "net_tx_total":80});
+        dispatch(&app, 1, "198.51.100.9", &hello.to_string(), &mut old, at(60)).unwrap();
+        send(&app, 1, &mut old, 61, &json!({"method":"report", "params":late}).to_string()).unwrap();
+
+        // A report already past the in-memory tag check can still be waiting for the writer.
+        app.db.insert_session_metric(old.db_epoch, 1, 60, &late).unwrap();
+        app.db.touch_session_seen(old.db_epoch, 1, 61, &late).unwrap();
+        app.db.set_ip_other(old.db_epoch, 1, "198.51.100.9").unwrap();
+        assert!(app
+            .db
+            .accumulate_session(old.db_epoch, 1, "boot", (900, 80), at(61).at, None)
+            .unwrap()
+            .is_none());
+        book_held(&app, Some((1, old.db_epoch)));
+        let restored = app.db.node(1).unwrap().unwrap();
+        assert_eq!(
+            (restored.hostname, restored.ip, restored.ipv4, restored.ip_other),
+            (before.hostname, before.ip, before.ipv4, before.ip_other)
+        );
+        assert_eq!((restored.last_seen, restored.mem_total), (before.last_seen, before.mem_total));
+        assert_eq!(app.agents.read().unwrap()[&1].metrics_json()["cpu"], 12.5);
+        assert!(app.db.metrics(1, Span::minutes(0, 60)).unwrap().is_empty());
+        assert_eq!(total_rx(&app, 1), 0);
+        let ended = release(&app, 1, fresh.tag).unwrap();
+        close(&app, 1, Some(&ended), &mut fresh);
+        assert_eq!(total_rx(&app, 1), 50);
+    }
+
     #[test]
     fn a_hub_stopping_books_every_reading_it_held() {
         let app = app();
-        let (a, b) = (node(&app), node(&app));
+        let (a, _rx_a) = connect(&app);
+        let (b, _rx_b) = connect(&app);
         for (id, rx) in [(a, 1_000), (b, 5_000)] {
             let reading = |rx, secs| Reading {
+                db_epoch: app.db.epoch(),
                 epoch: "e".into(),
                 counters: (rx, 0),
                 arrival: at(secs),
@@ -1990,8 +2214,8 @@ mod tests {
                 booked: false,
                 reset: i64::MAX,
             };
-            file(&app, id, reading(rx, 0)).unwrap();
-            file(&app, id, reading(rx + 700, 5)).unwrap();
+            file(&app, id, Session::default().tag, reading(rx, 0)).unwrap();
+            file(&app, id, Session::default().tag, reading(rx + 700, 5)).unwrap();
         }
         book_held(&app, None);
         assert_eq!((total_rx(&app, a), total_rx(&app, b)), (700, 700));
@@ -2153,6 +2377,47 @@ mod tests {
     }
 
     #[test]
+    fn ping_family_change_rejects_old_history_buffered_and_in_flight_results() {
+        let app = app();
+        let id = node(&app);
+        let mut task = PingTask {
+            target: "localhost:80".into(),
+            name: "test".into(),
+            interval: 60,
+            family: Some("v4".into()),
+            nodes: vec![id],
+            ..Default::default()
+        };
+        task.id = app.db.save_ping_task(&task).unwrap();
+        let measurement = || app.db.ping_tasks_for(id).unwrap()[0]["id"].as_i64().unwrap();
+        let v4 = measurement();
+        app.db.insert_pings(id, &[(v4, 1, 21), (v4, 3601, 25)]).unwrap();
+        assert_eq!(app.db.roll_up(10800, 30).unwrap(), 1);
+        let hours = Span { since: 0, step: 3600, hourly: true };
+        assert_eq!(app.db.ping_records(id, hours).unwrap().ping.len(), 2);
+        let mut session = Session::default();
+        send(&app, id, &mut session, 10, &result_json(v4, 22)).unwrap();
+        task.family = Some("v6".into());
+        assert_eq!(app.db.save_ping_task(&task).unwrap(), task.id);
+        let v6 = measurement();
+        assert_ne!(v4, v6);
+        send(&app, id, &mut session, 20, &result_json(v4, 23)).unwrap();
+        send(&app, id, &mut session, 60, &result_json(v6, 30)).unwrap();
+        assert!(results(&app, id).is_empty());
+        assert!(app.db.ping_records(id, hours).unwrap().ping.is_empty());
+        send(&app, id, &mut session, 120, r#"{"method":"whatever"}"#).unwrap();
+        assert_eq!(results(&app, id), [(task.id, 30)]);
+        task.name = "renamed".into();
+        app.db.save_ping_task(&task).unwrap();
+        assert_eq!(measurement(), v6);
+        assert_eq!(results(&app, id), [(task.id, 30)]);
+        task.family = Some("v4".into());
+        app.db.save_ping_task(&task).unwrap();
+        assert!(![v4, v6].contains(&measurement()));
+        assert!(results(&app, id).is_empty());
+    }
+
+    #[test]
     fn ping_results_are_recorded_and_bad_ones_ignored() {
         let app = app();
         let id = node(&app);
@@ -2231,7 +2496,7 @@ mod tests {
             send(&app, id, &mut session, 0, &result_json(one, latency)).unwrap();
         }
         send(&app, id, &mut session, 60, r#"{"method":"whatever"}"#).unwrap();
-        let loss = app.db.ping_records(id, Span::minutes(0, 60)).unwrap().1;
+        let loss = app.db.ping_records(id, Span::minutes(0, 60)).unwrap().loss;
         assert_eq!(loss[one.to_string()], 200.0 / 3.0, "the two timeouts before the reply count");
     }
 

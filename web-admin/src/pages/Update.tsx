@@ -11,7 +11,14 @@ import { Command, copy, OptionRow } from "@/components/common"
 import { api, behind, type Node, outdatedAgents } from "@/lib/api"
 import { upgradeCommand } from "@/lib/commands"
 
-export type Versions = { hub: string; hub_latest: string; agent_latest: string; notice: boolean }
+export type Versions = {
+  hub: string
+  hub_latest: string
+  agent_latest: string
+  hub_repo?: string
+  agent_repo?: string
+  notice: boolean
+}
 
 /**
  * What is running and what is published. Read once per panel load: the hub holds
@@ -28,7 +35,7 @@ export function useVersions() {
   return { versions, reload: load }
 }
 
-const releaseUrl = (repo: string, version: string) => `https://github.com/monitor-probe/${repo}/releases/tag/v${version}`
+const releaseUrl = (repo: string, version: string) => `https://github.com/${repo}/releases/tag/v${version}`
 
 /** `v1.2.0 → v1.3.0` when something is published, the running version alone otherwise. */
 function VersionPair({ current, latest }: { current: string; latest: string }) {
@@ -100,9 +107,9 @@ export function Update({ versions, reload, nodes, site, refusal }: {
           <h3 className="text-sm font-medium">hub</h3>
           <div className="flex items-center gap-3">
             <VersionPair current={versions.hub} latest={versions.hub_latest} />
-            {behind(versions.hub, versions.hub_latest) && (
+            {versions.hub_repo && behind(versions.hub, versions.hub_latest) && (
               <Button size="sm" variant="ghost" asChild>
-                <a href={releaseUrl("monitor", versions.hub_latest)} target="_blank" rel="noreferrer">
+                <a href={releaseUrl(versions.hub_repo, versions.hub_latest)} target="_blank" rel="noreferrer">
                   发布说明
                 </a>
               </Button>
@@ -136,9 +143,9 @@ export function Update({ versions, reload, nodes, site, refusal }: {
                   <Button size="sm" variant="secondary" onClick={() => copy(upgrade)}>
                     <Copy className="size-4" /> 复制命令
                   </Button>
-                  {versions.agent_latest && (
+                  {versions.agent_repo && versions.agent_latest && (
                     <Button size="sm" variant="ghost" asChild>
-                      <a href={releaseUrl("agent", versions.agent_latest)} target="_blank" rel="noreferrer">
+                      <a href={releaseUrl(versions.agent_repo, versions.agent_latest)} target="_blank" rel="noreferrer">
                         发布说明
                       </a>
                     </Button>

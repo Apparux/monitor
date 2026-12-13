@@ -11,7 +11,6 @@ import { ZoneInput } from "@/components/suggest"
 import {
   CARRIER_LABELS,
   DEFAULT_ROUTE_REGION,
-  encodeRoutePublicRetest,
   isRoutePublicRetestEnabled,
   parseRouteTargetsText,
   ROUTE_CARRIERS,
@@ -93,29 +92,23 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
   const { s, set, save } = useSettings()
   const iconPicker = useRef<HTMLInputElement>(null)
   const [targetsMode, setTargetsMode] = useState<"form" | "json">("form")
+  const [routeDraft, setRouteDraft] = useState<RouteTargetsConfig | string>()
+  const [publicDraft, setPublicDraft] = useState<boolean>()
   const [savingRoute, setSavingRoute] = useState(false)
   if (!s) return null
   const cdnOnly = s.origin_cdn_only === "on"
-  const routePublicRetest = isRoutePublicRetestEnabled(s.route_public_retest)
-  const rawRouteTargets =
-    typeof s.route_targets === "string"
-      ? s.route_targets
-      : s.route_targets
-        ? JSON.stringify(s.route_targets, null, 2)
-        : ""
+  const routePublicRetest = publicDraft ?? isRoutePublicRetestEnabled(s.route_public_retest)
+  const stored = "route_target_overrides" in s ? s.route_target_overrides : s.route_targets
+  const editor = routeDraft ?? (stored ? JSON.stringify(stored, null, 2) : "")
+  const rawRouteTargets = typeof editor === "string" ? editor : serializeRouteTargetsConfig(editor)
   const parsedTargets = parseRouteTargetsText(rawRouteTargets)
-  const targetsConfig: RouteTargetsConfig = parsedTargets.ok
-    ? parsedTargets.config
-    : { region: "", interval_secs: null, targets: [] }
-
-  const updateRouteTargetsConfig = (next: RouteTargetsConfig) => {
-    set("route_targets", serializeRouteTargetsConfig(next))
-  }
+  const targetsConfig = typeof editor === "object" ? editor : parsedTargets.ok ? parsedTargets.config : null
 
   const targetHostOf = (carrier: RouteCarrier, family: RouteFamily) =>
-    targetsConfig.targets.find((t) => t.carrier === carrier && t.family === family)?.host ?? ""
+    targetsConfig?.targets.find((t) => t.carrier === carrier && t.family === family)?.host ?? ""
 
   const setTargetHost = (carrier: RouteCarrier, family: RouteFamily, host: string) => {
+    if (!targetsConfig) return
     const others = targetsConfig.targets.filter(
       (t) => !(t.carrier === carrier && t.family === family),
     )
@@ -123,30 +116,21 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
     const nextTargets = trimmed
       ? [...others, { carrier, family, host: trimmed }]
       : others
-    updateRouteTargetsConfig({ ...targetsConfig, targets: nextTargets })
+    setRouteDraft({ ...targetsConfig, targets: nextTargets })
   }
 
   const saveRouteSettings = async () => {
-    const trimmedTargets = rawRouteTargets.trim()
-    if (trimmedTargets) {
-      const check = parseRouteTargetsText(trimmedTargets)
-      if (!check.ok) {
-        toast.error(check.error)
-        return
-      }
-    }
+    if (!parsedTargets.ok) return toast.error(parsedTargets.error)
     setSavingRoute(true)
-    try {
-      await save(
-        {
-          route_public_retest: encodeRoutePublicRetest(routePublicRetest, s.route_public_retest),
-          route_targets: trimmedTargets,
-        },
-        "回程检测设置已保存",
-      )
-    } finally {
-      setSavingRoute(false)
+    const ok = await save({
+      route_public_retest: routePublicRetest,
+      ...(routeDraft !== undefined ? { route_targets: parsedTargets.payload } : {}),
+    }, "回程检测设置已保存")
+    if (ok) {
+      setRouteDraft((current) => current === routeDraft ? undefined : current)
+      setPublicDraft((current) => current === publicDraft ? undefined : current)
     }
+    setSavingRoute(false)
   }
   // The offset dates follow now against this browser's: a hub on UTC by
   // accident starts "today" at the wrong hour without any other sign.
@@ -339,7 +323,7 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
             label="目标编辑模式"
             value={targetsMode}
             onPick={(mode) => {
-              if (mode === "form" && !parsedTargets.ok) {
+              if (!parsedTargets.ok) {
                 toast.error(parsedTargets.error)
                 return
               }
@@ -356,20 +340,17 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
           label="允许访客重测回程线路"
           hint="开启后公开页访客可点击重测（同节点冷却 30 分钟）；默认关闭，仅登录管理员可重测（冷却 60 秒）"
           checked={routePublicRetest}
-          onChange={(v) =>
-            set("route_public_retest", encodeRoutePublicRetest(v, s.route_public_retest))
-          }
+          onChange={setPublicDraft}
         />
 
-        {targetsMode === "form" && parsedTargets.ok ? (
+        {targetsMode === "form" && targetsConfig ? (
           <div className="space-y-4">
             <div className="grid gap-4 sm:grid-cols-2">
               <Field label="目标地区名称" hint={`公开页展示在默认线路名称前，留空默认「${DEFAULT_ROUTE_REGION}」`}>
                 <Input
-                  maxLength={16}
                   value={targetsConfig.region}
                   onChange={(e) =>
-                    updateRouteTargetsConfig({ ...targetsConfig, region: e.target.value })
+                    setRouteDraft({ ...targetsConfig, region: e.target.value })
                   }
                   placeholder={DEFAULT_ROUTE_REGION}
                 />
@@ -377,14 +358,15 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
               <Field label="自动检测间隔（秒）" hint="留空使用默认 43200 秒（12 小时）">
                 <Input
                   type="number"
-                  min={60}
+                  min={1}
+                  max={4294967295}
                   value={targetsConfig.interval_secs ?? ""}
                   onChange={(e) => {
                     const n = Number(e.target.value)
-                    updateRouteTargetsConfig({
+                    setRouteDraft({
                       ...targetsConfig,
                       interval_secs:
-                        e.target.value.trim() && Number.isFinite(n) && n > 0 ? Math.round(n) : null,
+                        e.target.value.trim() ? n : null,
                     })
                   }}
                   placeholder="43200"
@@ -413,25 +395,26 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
               rows={8}
               className={TEXTAREA}
               value={rawRouteTargets}
-              onChange={(e) => set("route_targets", e.target.value)}
+              onChange={(e) => setRouteDraft(e.target.value)}
               placeholder={`{\n  "region": "${DEFAULT_ROUTE_REGION}",\n  "interval_secs": 43200,\n  "targets": [\n    { "carrier": "ct", "family": "v4", "host": "" }\n  ]\n}`}
             />
-            {!parsedTargets.ok && (
-              <p className="text-xs text-destructive">{parsedTargets.error}</p>
-            )}
           </Field>
+        )}
+        {!parsedTargets.ok && <p role="alert" className="text-xs text-destructive">{parsedTargets.error}</p>}
+        {typeof s.route_config_error === "string" && routeDraft === undefined && (
+          <p role="alert" className="text-xs text-destructive">{s.route_config_error}</p>
         )}
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" disabled={savingRoute} onClick={() => void saveRouteSettings()}>
+          <Button size="sm" disabled={savingRoute || !parsedTargets.ok || (Boolean(s.route_config_error) && routeDraft === undefined)} onClick={() => void saveRouteSettings()}>
             {savingRoute ? "保存中…" : "保存回程设置"}
           </Button>
-          {rawRouteTargets.trim() !== "" && (
+          {(rawRouteTargets.trim() !== "" || (Boolean(s.route_config_error) && routeDraft === undefined)) && (
             <Button
               size="sm"
               variant="ghost"
               disabled={savingRoute}
-              onClick={() => set("route_targets", "")}
+              onClick={() => setRouteDraft("")}
             >
               清空并恢复默认目标
             </Button>

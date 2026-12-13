@@ -12,7 +12,6 @@ import {
   configSections,
   configValues,
   currentIface,
-  encodeRoutePublicRetest,
   fits,
   gbOf,
   GIB,
@@ -299,15 +298,24 @@ assert.equal(isRoutePublicRetestEnabled("true"), true)
 assert.equal(isRoutePublicRetestEnabled("on"), true)
 assert.equal(isRoutePublicRetestEnabled("false"), false)
 assert.equal(isRoutePublicRetestEnabled("off"), false)
-assert.equal(encodeRoutePublicRetest(true, "off"), "on")
-assert.equal(encodeRoutePublicRetest(true, false), true)
-assert.equal(encodeRoutePublicRetest(true, ""), "true")
 
 {
   const emptyParsed = parseRouteTargetsText("")
   assert.equal(emptyParsed.ok, true)
   assert.equal(parseRouteTargetsText("{bad").ok, false)
 
+  const slot = { carrier: "ct", family: "v6", host: "2001:db8::1" }
+  for (const host of ["::ffff:0:192.0.2.1", "::ffff:1:2:3", "2001:db8::1"]) {
+    assert.equal(parseRouteTargetsText(JSON.stringify({ targets: [{ ...slot, host }] })).ok, true, host)
+  }
+  for (const host of ["::ffff:192.0.2.1", "0:0:0:0:0:FFFF:c000:201", "::ffff:0:0"]) {
+    assert.equal(parseRouteTargetsText(JSON.stringify({ targets: [{ ...slot, host }] })).ok, false, host)
+  }
+  for (const invalid of [[], { targets: [slot, slot] }, { targets: [{ ...slot, host: "" }] },
+    { targets: [{ ...slot, host: "::ffff:127.0.0.1" }] }, { targets: [{ ...slot, host: "1.2.3.4" }] },
+    { interval_secs: 0.3 }, { interval_secs: 4294967296 }, { region: 12 }, { foo: true }]) {
+    assert.equal(parseRouteTargetsText(JSON.stringify(invalid)).ok, false)
+  }
   const text = serializeRouteTargetsConfig({
     region: "福建",
     interval_secs: 43200,
@@ -316,6 +324,7 @@ assert.equal(encodeRoutePublicRetest(true, ""), "true")
   const parsed = parseRouteTargetsText(text)
   assert.equal(parsed.ok, true)
   if (parsed.ok) {
+    assert.deepEqual(parsed.payload, JSON.parse(text))
     assert.equal(parsed.config.region, "福建")
     assert.equal(parsed.config.interval_secs, 43200)
     assert.deepEqual(parsed.config.targets, [{ carrier: "ct", family: "v4", host: "1.2.3.4" }])

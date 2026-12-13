@@ -129,24 +129,25 @@ export function GroupDialog({ nodes, onClose, onSaved }: { nodes: Node[]; onClos
   )
 }
 
+function tagsWithDraft(tags: string[], draft: string) {
+  return normalizeTags([...tags, ...draft.split(/[,，;；\n]/)])
+}
+
 function TagsInput({
   value,
+  draft,
+  setDraft,
   suggestions,
   onChange,
 }: {
   value: string[]
+  draft: string
+  setDraft: (draft: string) => void
   suggestions: string[]
   onChange: (next: string[]) => void
 }) {
-  const [draft, setDraft] = useState("")
-
-  const addDraft = (raw: string) => {
-    const parts = raw
-      .split(/[,，;；\n]/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-    if (!parts.length) return
-    const next = normalizeTags([...value, ...parts])
+  const addDraft = (suggestion?: string) => {
+    const next = tagsWithDraft(suggestion ? [...value, suggestion] : value, draft)
     const err = validateTags(next)
     if (err) {
       toast.error(err)
@@ -184,14 +185,16 @@ function TagsInput({
       <div className="flex items-center gap-2">
         <Input
           value={draft}
-          maxLength={MAX_NODE_TAG_CHARS * 2}
           disabled={value.length >= MAX_NODE_TAGS}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return
             if (e.key === "Enter" || e.key === "," || e.key === "，") {
               e.preventDefault()
-              addDraft(draft)
-            } else if (e.key === "Backspace" && !draft && value.length > 0) {
+              addDraft()
+              return
+            }
+            if (e.key === "Backspace" && !draft && value.length > 0) {
               removeAt(value.length - 1)
             }
           }}
@@ -206,7 +209,7 @@ function TagsInput({
           variant="outline"
           size="sm"
           disabled={!draft.trim() || value.length >= MAX_NODE_TAGS}
-          onClick={() => addDraft(draft)}
+          onClick={() => addDraft()}
         >
           <Plus className="size-3.5" /> 添加
         </Button>
@@ -239,6 +242,7 @@ export function TagsDialog({
   onClose: () => void
   onSaved: () => void
 }) {
+  const [draft, setDraft] = useState("")
   const [tags, setTags] = useState<string[]>([])
   const [chosen, setChosen] = useState<Set<number>>(new Set())
   const [saving, setSaving] = useState(false)
@@ -255,7 +259,8 @@ export function TagsDialog({
     })
 
   async function save() {
-    const cleaned = normalizeTags(tags)
+    const cleaned = tagsWithDraft(tags, draft)
+    if (draft.trim() && !cleaned.length) return toast.error("请输入有效标签")
     const err = validateTags(cleaned)
     if (err) return toast.error(err)
     setSaving(true)
@@ -293,7 +298,7 @@ export function TagsDialog({
               label={`标签（${tags.length} / ${MAX_NODE_TAGS}）`}
               hint="公开页卡片标题下方展示，按回车或逗号添加"
             >
-              <TagsInput value={tags} suggestions={allSuggestions} onChange={setTags} />
+              <TagsInput value={tags} draft={draft} setDraft={setDraft} suggestions={allSuggestions} onChange={setTags} />
             </Field>
             <NodePicker nodes={nodes} chosen={chosen} onPick={pick} />
           </div>
@@ -301,7 +306,7 @@ export function TagsDialog({
             <Button type="button" variant="ghost" onClick={onClose}>取消</Button>
             <Button type="submit" disabled={saving || !ids.length} className="max-w-full gap-0">
               <span className="truncate">
-                {tags.length ? `应用 ${tags.length} 个标签` : "清空标签"}
+                {draft.trim() || tags.length ? `应用 ${tagsWithDraft(tags, draft).length} 个标签` : "清空标签"}
               </span>
               {ids.length > 0 && <span className="tnum shrink-0">（{ids.length} 台）</span>}
             </Button>
@@ -413,6 +418,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
   const [tab, setTab] = useState<NodeTab>("basic")
   const [form, setForm] = useState(node)
   const initialTags = normalizeTags(node.tags ?? [])
+  const [draft, setDraft] = useState("")
   const [tags, setTags] = useState<string[]>(() => initialTags)
   const allSuggestions = tagsOf(nodes)
   // The GB everything on the traffic page is entered in, the provider's.
@@ -463,7 +469,8 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
 
   async function save() {
     if (!form.name.trim()) return refuse("basic", "请填写节点名称")
-    const cleanedTags = normalizeTags(tags)
+    const cleanedTags = tagsWithDraft(tags, draft)
+    if (draft.trim() && !cleanedTags.length) return refuse("basic", "请输入有效标签")
     const tagsErr = validateTags(cleanedTags)
     if (tagsErr) return refuse("basic", tagsErr)
     const resetOn = Number(resetDay)
@@ -578,7 +585,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
                   label={`标签（${tags.length} / ${MAX_NODE_TAGS}）`}
                   hint={`公开页可见，每个最多 ${MAX_NODE_TAG_CHARS} 字，最多 ${MAX_NODE_TAGS} 个`}
                 >
-                  <TagsInput value={tags} suggestions={allSuggestions} onChange={setTags} />
+                  <TagsInput value={tags} draft={draft} setDraft={setDraft} suggestions={allSuggestions} onChange={setTags} />
                 </Field>
                 <section className="space-y-3">
                   {/* The two addresses equal in width; on a phone each takes a row. */}

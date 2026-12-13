@@ -22,6 +22,7 @@ const FUJIAN: [(&str, &str, &str); 6] = [
 ];
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Target {
     pub carrier: String,
     pub family: String,
@@ -29,8 +30,10 @@ pub struct Target {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(skip)]
+    pub generation: u64,
     pub region: String,
     pub interval_secs: u32,
     pub targets: [Target; 6],
@@ -54,6 +57,7 @@ fn default_interval_secs() -> u32 {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            generation: 0,
             region: DEFAULT_REGION.into(),
             interval_secs: default_interval_secs(),
             targets: FUJIAN.map(|(carrier, family, host)| Target {
@@ -107,7 +111,10 @@ impl Config {
             let t = &mut config.targets[if complete { index } else { slot }];
             *t = target;
             if let Ok(ip) = t.host.parse::<IpAddr>() {
-                ensure!(ip.is_ipv6() == (t.family == "v6"), "目标地址与地址族不符");
+                ensure!(
+                    ip == ip.to_canonical() && ip.is_ipv6() == (t.family == "v6"),
+                    "目标地址与地址族不符"
+                );
                 continue;
             }
             let host = t.host.strip_suffix('.').unwrap_or(&t.host);
@@ -129,7 +136,7 @@ impl Config {
     pub fn frame(&self) -> String {
         json!({
             "method": "route.targets",
-            "params": {"interval_secs": self.interval_secs, "targets": self.targets}
+            "params": {"generation": self.generation, "interval_secs": self.interval_secs, "targets": self.targets}
         })
         .to_string()
     }
@@ -147,6 +154,8 @@ pub struct Leg {
 
 #[derive(Debug, Deserialize)]
 pub struct Batch {
+    pub generation: Option<u64>,
+    pub request_id: Option<String>,
     pub tested_at: i64,
     pub results: [Leg; 6],
 }
@@ -168,7 +177,9 @@ impl Batch {
             ensure!(
                 r.hops.len() <= 30
                     && r.hops.iter().all(|h| {
-                        h == "*" || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6() == (r.family == "v6"))
+                        h == "*"
+                            || h.parse::<IpAddr>()
+                                .is_ok_and(|ip| ip == ip.to_canonical() && ip.is_ipv6() == (r.family == "v6"))
                     }),
                 "invalid route hops"
             );
@@ -185,6 +196,8 @@ pub struct PublicLeg {
 
 #[derive(Default, Serialize)]
 pub struct Summary {
+    pub completed_request_id: Option<String>,
+    pub pending_request_id: Option<String>,
     pub tested_at: i64,
     pub region: String,
     pub pending: bool,
@@ -197,13 +210,25 @@ pub fn can_run(last: i64, now: i64, admin: bool) -> bool {
     last == 0 || now.saturating_sub(last) >= if admin { 60 } else { 1_800 }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admission {
+    Accepted,
+    Busy,
+    Offline,
+}
+
 #[derive(Debug, Default)]
 pub struct Run {
     pub queued: bool,
+    pub request_id: Option<String>,
     pub requested: Option<Instant>,
 }
 
 impl Run {
+    pub fn pending_id(&self) -> Option<&str> {
+        self.request_id.as_deref().filter(|_| self.pending())
+    }
+
     pub fn pending(&self) -> bool {
         // The agent finishes within 31s. A connected older agent may ignore route.run entirely.
         self.requested.is_some_and(|at| at.elapsed() < Duration::from_secs(60))
@@ -213,6 +238,28 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clock_step_back_is_not_a_completed_cooldown() {
+        for admin in [false, true] {
+            assert!(!can_run(1001, 1000, admin));
+            assert!(!can_run(i64::MAX, 1000, admin));
+        }
+    }
+
+    #[test]
+    fn only_the_ipv4_mapped_prefix_is_rejected_as_non_native_v6() {
+        for (host, valid) in [
+            ("::ffff:192.0.2.1", false),
+            ("0:0:0:0:0:FFFF:c000:201", false),
+            ("::ffff:0:192.0.2.1", true),
+            ("::ffff:1:2:3", true),
+            ("2001:db8::1", true),
+        ] {
+            let raw = json!({"targets":[{"carrier":"ct","family":"v6","host":host}]});
+            assert_eq!(Config::from_setting(&raw).is_ok(), valid, "{host}");
+        }
+    }
 
     #[test]
     fn partial_settings_fill_the_unspecified_fujian_targets() {

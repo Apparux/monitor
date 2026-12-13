@@ -15,6 +15,8 @@ export type NodeRouteFamilyMap = {
 }
 
 export type NodeRouteSummary = {
+  completed_request_id?: string | null
+  pending_request_id?: string | null
   tested_at: number
   region?: string | null
   pending: boolean
@@ -33,6 +35,9 @@ export type RouteProbeResultItem = {
 }
 
 export type NodeRouteDetail = {
+  completed_request_id?: string
+  pending_request_id?: string
+  can_retest?: boolean
   tested_at: number | null
   region: string
   pending: boolean
@@ -300,7 +305,12 @@ export function normalizeNodeRouteDetail(raw: unknown): NodeRouteDetail {
     }
   }
 
-  return { tested_at: testedAt, region, pending, results }
+  return {
+    tested_at: testedAt, region, pending, results,
+    completed_request_id: typeof obj.completed_request_id === "string" ? obj.completed_request_id : undefined,
+    pending_request_id: typeof obj.pending_request_id === "string" ? obj.pending_request_id : undefined,
+    can_retest: typeof obj.can_retest === "boolean" ? obj.can_retest : undefined,
+  }
 }
 
 /** Reads `route_public_retest` across bool, "true"/"false", and "on"/"off" encodings. */
@@ -308,87 +318,82 @@ export function isRoutePublicRetestEnabled(value: unknown): boolean {
   return value === true || value === "true" || value === "on" || value === "1" || value === 1
 }
 
-/** Encodes `route_public_retest` preserving the hub's existing wire convention. */
-export function encodeRoutePublicRetest(enabled: boolean, original: unknown): string | boolean {
-  if (typeof original === "boolean") return enabled
-  if (original === "on" || original === "off") return enabled ? "on" : "off"
-  return enabled ? "true" : "false"
+export type RouteOverrides = {
+  region?: string
+  interval_secs?: number
+  targets?: RouteTargetEntry[]
 }
 
-/** Parses `route_targets` JSON text into structured fields for the settings form. */
-export function parseRouteTargetsText(raw: string): { ok: true; config: RouteTargetsConfig } | { ok: false; error: string } {
-  const trimmed = raw.trim()
-  const emptyConfig = (): RouteTargetsConfig => ({
-    region: "",
-    interval_secs: null,
-    targets: [],
-  })
-  if (!trimmed) return { ok: true, config: emptyConfig() }
+function validRouteHost(host: string, family: RouteFamily) {
+  if (host.includes(":")) {
+    if (family !== "v6" || !/^[\da-f:.]+$/i.test(host)) return false
+    try {
+      const canonical = new URL(`http://[${host}]/`).hostname
+      return !/^\[::ffff:[\da-f]{1,4}:[\da-f]{1,4}\]$/.test(canonical)
+    } catch {
+      return false
+    }
+  }
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host) && host.split(".").every((n) => Number(n) <= 255 && String(Number(n)) === n)) {
+    return family === "v4"
+  }
+  const domain = host.replace(/\.$/, "")
+  return domain.length <= 253 && domain.split(".").every((part) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(part))
+}
 
+export function parseRouteTargetsText(raw: string):
+  | { ok: true; config: RouteTargetsConfig; payload: RouteOverrides | null }
+  | { ok: false; error: string } {
   let parsed: unknown
   try {
-    parsed = JSON.parse(trimmed)
+    parsed = raw.trim() ? JSON.parse(raw) : null
   } catch {
-    return { ok: false, error: "route_targets 不是合法 JSON" }
+    return { ok: false, error: "回程设置不是合法的 JSON" }
   }
-
-  const readTargets = (list: unknown): RouteTargetEntry[] | null => {
-    if (!Array.isArray(list)) return null
-    const out: RouteTargetEntry[] = []
-    for (const item of list) {
-      if (!item || typeof item !== "object" || Array.isArray(item)) return null
-      const rec = item as Record<string, unknown>
-      if (!isRouteCarrier(rec.carrier) || !isRouteFamily(rec.family) || typeof rec.host !== "string") {
-        return null
-      }
-      const host = rec.host.trim()
-      if (host) out.push({ carrier: rec.carrier, family: rec.family, host })
+  if (parsed === null) return { ok: true, config: { region: "", interval_secs: null, targets: [] }, payload: null }
+  if (typeof parsed !== "object" || Array.isArray(parsed) ||
+      Object.keys(parsed).some((key) => !["region", "interval_secs", "targets"].includes(key))) {
+    return { ok: false, error: "请使用只含 region、interval_secs 和 targets 的 JSON 对象" }
+  }
+  const { region = "", interval_secs, targets = [] } = parsed as Record<string, unknown>
+  if (typeof region !== "string" || [...region.trim()].length > 32 || /\p{Cc}/u.test(region.trim())) {
+    return { ok: false, error: "地区名称最多 32 个字符，不能含控制字符" }
+  }
+  if (interval_secs !== undefined && (typeof interval_secs !== "number" || !Number.isInteger(interval_secs) || interval_secs < 1 || interval_secs > 4294967295)) {
+    return { ok: false, error: "检测周期须为 1 到 4294967295 之间的整数秒" }
+  }
+  if (!Array.isArray(targets)) return { ok: false, error: "targets 须为数组" }
+  const slots = new Set<string>()
+  const entries: RouteTargetEntry[] = []
+  for (const target of targets as unknown[]) {
+    if (!target || typeof target !== "object" || Array.isArray(target) || Object.keys(target).length !== 3) {
+      return { ok: false, error: "每个目标只需填写 carrier、family 和 host" }
     }
-    return out
+    const { carrier, family, host } = target as Record<string, unknown>
+    if (!isRouteCarrier(carrier) || !isRouteFamily(family)) return { ok: false, error: "运营商或地址族无效" }
+    const slot = `${CARRIER_LABELS[carrier]} ${family.toUpperCase()}`
+    if (slots.has(slot)) return { ok: false, error: `${slot} 目标重复` }
+    if (typeof host !== "string" || !validRouteHost(host, family)) return { ok: false, error: `${slot} 须填写匹配的 IP 或域名` }
+    slots.add(slot)
+    entries.push({ carrier, family, host })
   }
-
-  if (Array.isArray(parsed)) {
-    const targets = readTargets(parsed)
-    if (!targets) {
-      return { ok: false, error: "targets 每项必须包含 carrier (ct/cu/cm)、family (v4/v6) 和 host" }
-    }
-    return { ok: true, config: { region: "", interval_secs: null, targets } }
+  const payload: RouteOverrides = {}
+  if (region.trim()) payload.region = region.trim()
+  if (typeof interval_secs === "number") payload.interval_secs = interval_secs
+  if (entries.length) payload.targets = entries
+  return {
+    ok: true,
+    config: { region: region.trim(), interval_secs: payload.interval_secs ?? null, targets: entries },
+    payload,
   }
-
-  if (parsed && typeof parsed === "object") {
-    const obj = parsed as Record<string, unknown>
-    const region = typeof obj.region === "string" ? obj.region.trim() : ""
-    const interval =
-      typeof obj.interval_secs === "number" && Number.isFinite(obj.interval_secs) && obj.interval_secs > 0
-        ? Math.round(obj.interval_secs)
-        : null
-    const targets = obj.targets === undefined ? [] : readTargets(obj.targets)
-    if (!targets) {
-      return { ok: false, error: "targets 需为数组，每项包含 carrier (ct/cu/cm)、family (v4/v6) 和 host" }
-    }
-    return { ok: true, config: { region, interval_secs: interval, targets } }
-  }
-
-  return { ok: false, error: "route_targets 须为 JSON 对象或目标数组" }
 }
 
-/** Serializes structured route_targets form fields back to compact JSON (or "" when all empty). */
 export function serializeRouteTargetsConfig(config: RouteTargetsConfig): string {
-  const region = config.region.trim()
-  const interval =
-    config.interval_secs !== null && Number.isFinite(config.interval_secs) && config.interval_secs > 0
-      ? Math.round(config.interval_secs)
-      : null
-  const targets = config.targets
-    .map((t) => ({ carrier: t.carrier, family: t.family, host: t.host.trim() }))
-    .filter((t) => t.host.length > 0)
-
-  if (!region && interval === null && targets.length === 0) return ""
-  const payload: Record<string, unknown> = {}
-  if (region) payload.region = region
-  if (interval !== null) payload.interval_secs = interval
-  if (targets.length > 0) payload.targets = targets
-  return JSON.stringify(payload, null, 2)
+  const payload: RouteOverrides = {}
+  if (config.region) payload.region = config.region
+  if (config.interval_secs !== null) payload.interval_secs = config.interval_secs
+  if (config.targets.length) payload.targets = config.targets
+  return Object.keys(payload).length ? JSON.stringify(payload, null, 2) : ""
 }
 
 /** Every group in use, in the order of the first node carrying it: the node order decides the group order. */

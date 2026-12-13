@@ -103,6 +103,9 @@ pub struct Releases {
     /// Tags without their leading `v`, empty where the lookup failed.
     pub hub: String,
     pub agent: String,
+    /// Operator-facing failure summary when either lookup failed; empty when
+    /// both succeeded.
+    pub error: String,
 }
 
 impl App {
@@ -200,12 +203,20 @@ fn release_url(app: &App, arch: &str) -> String {
     )
 }
 
-/// Places the panel's GitHub proxy in front of a github.com URL when one is
-/// set. Shared by the agent relay and the theme updater: a hub that cannot reach
-/// github.com for one cannot reach it for the other.
+/// The configured GitHub proxy base URL, trimmed and without a trailing `/`,
+/// or `None` when the hub connects directly.
+pub fn github_proxy(app: &App) -> Option<String> {
+    let raw = app.db.get("github_proxy")?;
+    let trimmed = raw.trim().trim_end_matches('/');
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Places the panel's GitHub proxy in front of a GitHub URL when one is set.
+/// Shared by version checks, the agent relay, and the theme updater: a hub that
+/// cannot reach GitHub for one cannot reach it for the others.
 pub fn proxied(app: &App, url: String) -> String {
-    match app.db.get("github_proxy").filter(|v| !v.trim().is_empty()) {
-        Some(proxy) => format!("{}/{url}", proxy.trim().trim_end_matches('/')),
+    match github_proxy(app) {
+        Some(proxy) => format!("{proxy}/{url}"),
         None => url,
     }
 }

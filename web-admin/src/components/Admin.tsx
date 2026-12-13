@@ -41,7 +41,7 @@ export function Admin({
   refusal: string
   reloadMe: () => void
 }) {
-  const { versions, reload } = useVersions()
+  const { versions, checking, reload } = useVersions()
   // Below `md` the sections are one scrolling row about twice the width of a
   // phone, so a page opened directly would otherwise have its button out of
   // view. Only the row scrolls, never the window.
@@ -97,9 +97,14 @@ export function Admin({
         ) : path === "/admin/security" ? (
           <Security site={site} />
         ) : path === "/admin/settings" ? (
-          <SettingsTab onSaved={reloadMe} />
+          <SettingsTab
+            onSaved={() => {
+              reloadMe()
+              void reload().catch(() => {})
+            }}
+          />
         ) : path === "/admin/update" ? (
-          <Update versions={versions} reload={reload} nodes={nodes} site={site} refusal={refusal} />
+          <Update versions={versions} checking={checking} reload={reload} nodes={nodes} site={site} refusal={refusal} />
         ) : (
           <Nodes nodes={nodes} refresh={refresh} site={site} refusal={refusal} />
         )}

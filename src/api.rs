@@ -2190,13 +2190,30 @@ pub async fn upload_theme(
 /// same `theme.tar.gz` the upload button accepts.
 const ARCHIVE: &str = "theme.tar.gz";
 
-/// How long a release lookup stands before the panel asks GitHub again, and how
-/// long a failed one does. The short retry keeps one unreachable moment from
-/// hiding an update for the rest of the day; the long one keeps a panel left
-/// open on a screen to four lookups a day, well inside the 60 per hour an
-/// unauthenticated caller is allowed.
+/// How long a release lookup stands before the panel asks GitHub again, how
+/// long a failed one does, and the minimum gap between explicit refresh clicks.
+/// The short retry keeps one unreachable moment from hiding an update for the
+/// rest of the day; the long one keeps a panel left open on a screen to four
+/// lookups a day, well inside the 60 per hour an unauthenticated caller is
+/// allowed.
 const RELEASES_FRESH: i64 = 6 * 3600;
 const RELEASES_RETRY: i64 = 600;
+const RELEASES_REFRESH_COOLDOWN: i64 = 5;
+
+const GITHUB_API_ORIGIN: &str = "https://api.github.com";
+const GITHUB_WEB_ORIGIN: &str = "https://github.com";
+const GITHUB_API_ACCEPT: &str = "application/vnd.github+json";
+const JSON_ACCEPT: &str = "application/json";
+
+#[derive(Default, Deserialize)]
+pub struct VersionQuery {
+    #[serde(default)]
+    refresh: Option<String>,
+}
+
+fn wants_refresh(value: Option<&str>) -> bool {
+    matches!(value, Some("1" | "true" | "yes"))
+}
 
 /// What is running here, and what is published. The agent's own version travels
 /// in its hello and is already in the node list, so the panel compares the two
@@ -2206,21 +2223,39 @@ const RELEASES_RETRY: i64 = 600;
 /// anonymous callers, to whom the running hub version is not disclosed. Nothing
 /// is fetched until an administrator opens the panel, so a hub whose panel is
 /// never opened makes no outbound request.
-pub async fn versions(_: Admin, State(app): State<Shared>) -> Json<Value> {
+pub async fn versions(_: Admin, State(app): State<Shared>, Query(q): Query<VersionQuery>) -> Json<Value> {
+    let now = Utc::now().timestamp();
+    let refresh = wants_refresh(q.refresh.as_deref());
+    let proxy_before = crate::github_proxy(&app);
     let cached = app.releases.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let latest = if fresh_enough(&cached, Utc::now().timestamp()) {
+    let use_cached = if refresh {
+        cached.read_at != 0 && (0..RELEASES_REFRESH_COOLDOWN).contains(&(now - cached.read_at))
+    } else {
+        fresh_enough(&cached, now)
+    };
+    let latest = if use_cached {
         cached
     } else {
         // Both at once: one round trip of latency rather than two, and neither
         // lookup depends on the other.
-        let (hub, agent) =
-            tokio::join!(latest_tag(&app, crate::HUB_REPO), latest_tag(&app, crate::AGENT_REPO));
+        let p = proxy_before.as_deref();
+        let (hub_res, agent_res) =
+            tokio::join!(latest_tag(&app, p, crate::HUB_REPO), latest_tag(&app, p, crate::AGENT_REPO));
+        let error = match (&hub_res, &agent_res) {
+            (Ok(_), Ok(_)) => String::new(),
+            (Err(e), _) | (_, Err(e)) => versions_error_message(e),
+        };
         let read = crate::Releases {
             read_at: Utc::now().timestamp(),
-            hub: hub.unwrap_or_default(),
-            agent: agent.unwrap_or_default(),
+            hub: hub_res.unwrap_or_default(),
+            agent: agent_res.unwrap_or_default(),
+            error,
         };
-        *app.releases.lock().unwrap_or_else(|e| e.into_inner()) = read.clone();
+        // Only cache when `github_proxy` did not change mid-flight; otherwise a
+        // slow direct lookup finishing late would overwrite a newer proxied one.
+        if crate::github_proxy(&app) == proxy_before {
+            *app.releases.lock().unwrap_or_else(|e| e.into_inner()) = read.clone();
+        }
         read
     };
     Json(json!({
@@ -2235,6 +2270,8 @@ pub async fn versions(_: Admin, State(app): State<Shared>) -> Json<Value> {
         // Whether the navigation marks an update. It governs the mark alone: the
         // lookup runs either way, so the update page still answers when opened.
         "notice": app.db.get("update_notice").as_deref() != Some("off"),
+        "proxy_configured": proxy_before.is_some(),
+        "error": latest.error,
     }))
 }
 
@@ -2248,35 +2285,296 @@ fn fresh_enough(cached: &crate::Releases, now: i64) -> bool {
     cached.read_at != 0 && (0..holds).contains(&(now - cached.read_at))
 }
 
-/// The tag of a repository's latest release, without its leading `v`, or None
-/// where GitHub could not be read, which costs only the update notice.
-async fn latest_tag(app: &App, repo: &str) -> Option<String> {
-    let tag = latest_release(app, repo).await.ok()?.tag_name;
-    Some(tag.strip_prefix('v').unwrap_or(&tag).to_owned())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseErrorKind {
+    NotFound,
+    RateLimited,
+    HttpStatus(u16),
+    InvalidResponse,
+    Unreachable,
 }
 
-/// The latest release of `owner/repo`. Unauthenticated: 60 requests per hour from
-/// this address. GitHub returns 403 without a User-Agent. Never through the
-/// panel's GitHub proxy, which most mirrors provide for release downloads alone.
-async fn latest_release(app: &App, repo: &str) -> reqwest::Result<Release> {
-    app.http
-        .get(format!("https://api.github.com/repos/{repo}/releases/latest"))
+#[derive(Debug)]
+struct ReleaseLookupError {
+    via_proxy: bool,
+    kind: ReleaseErrorKind,
+    detail: String,
+}
+
+#[derive(Debug)]
+struct AttemptError {
+    kind: ReleaseErrorKind,
+    /// True when the peer did not answer at all (connect failure or timeout).
+    transport: bool,
+    detail: String,
+}
+
+fn versions_error_message(err: &ReleaseLookupError) -> String {
+    use ReleaseErrorKind as K;
+
+    const SWITCH_OR_DIRECT: &str = "可在「设置 → GitHub 代理」更换代理，或清空后直连。";
+    const CONFIG_PROXY: &str = "可在「设置 → GitHub 代理」配置镜像（如 https://gh-proxy.org）";
+    const PROXY_LIMITED: &str = "可在「设置 → GitHub 代理」更换代理或稍后再试。";
+
+    if err.via_proxy {
+        match err.kind {
+            K::RateLimited => format!("经当前 GitHub 代理查询被限流，{PROXY_LIMITED}"),
+            K::InvalidResponse => format!("当前 GitHub 代理返回了无法识别的内容，{SWITCH_OR_DIRECT}"),
+            K::HttpStatus(code) => format!("经当前 GitHub 代理查询失败（HTTP {code}），{SWITCH_OR_DIRECT}"),
+            K::NotFound => format!("经当前 GitHub 代理查不到 release，{SWITCH_OR_DIRECT}"),
+            K::Unreachable => format!("经当前 GitHub 代理连不上 GitHub，{SWITCH_OR_DIRECT}"),
+        }
+    } else {
+        match err.kind {
+            K::RateLimited => format!("GitHub 限制了未认证请求次数，{CONFIG_PROXY}，或稍后再试。"),
+            K::InvalidResponse => "GitHub 返回了无法识别的内容，请稍后重试。".into(),
+            K::HttpStatus(code) => format!("GitHub 返回了 HTTP {code}，请稍后重试，或{CONFIG_PROXY}。"),
+            K::NotFound => "查不到仓库的正式 release，请稍后重试。".into(),
+            K::Unreachable => format!("这台 hub 连不上 GitHub，{CONFIG_PROXY}，或设置 HTTPS_PROXY。"),
+        }
+    }
+}
+
+/// The tag of a repository's latest release, without its leading `v`.
+async fn latest_tag(app: &App, proxy: Option<&str>, repo: &str) -> Result<String, ReleaseLookupError> {
+    let rel = latest_release_from(&app.http, proxy, GITHUB_API_ORIGIN, GITHUB_WEB_ORIGIN, repo).await?;
+    Ok(rel.tag_name.strip_prefix('v').unwrap_or(&rel.tag_name).to_owned())
+}
+
+/// The latest release of `owner/repo`. Uses the panel's `github_proxy` when
+/// configured, with fallbacks across GitHub's API, web JSON, and Atom feed so
+/// mirrors that only forward `github.com` or shared IPs hitting API rate limits
+/// still resolve the latest tag.
+async fn latest_release(app: &App, repo: &str) -> Result<Release, ReleaseLookupError> {
+    let proxy = crate::github_proxy(app);
+    latest_release_from(&app.http, proxy.as_deref(), GITHUB_API_ORIGIN, GITHUB_WEB_ORIGIN, repo).await
+}
+
+async fn latest_release_from(
+    http: &reqwest::Client,
+    proxy: Option<&str>,
+    api_origin: &str,
+    web_origin: &str,
+    repo: &str,
+) -> Result<Release, ReleaseLookupError> {
+    use std::time::Duration;
+
+    let api_url = format!("{api_origin}/repos/{repo}/releases/latest");
+    let web_latest_url = format!("{web_origin}/{repo}/releases/latest");
+    let atom_url = format!("{web_origin}/{repo}/releases.atom");
+
+    if let Some(proxy) = proxy {
+        let proxy = proxy.trim().trim_end_matches('/');
+        let proxied_api = format!("{proxy}/{api_url}");
+        let first_err = match fetch_release_json(http, &proxied_api, GITHUB_API_ACCEPT, None).await {
+            Ok(release) => return Ok(release),
+            Err(err) => err,
+        };
+
+        if !first_err.transport {
+            let proxied_web = format!("{proxy}/{web_latest_url}");
+            let t = Some(Duration::from_secs(10));
+            if let Ok(release) = fetch_release_json(http, &proxied_web, JSON_ACCEPT, t).await {
+                return Ok(release);
+            }
+
+            let proxied_atom = format!("{proxy}/{atom_url}");
+            if let Ok(release) = fetch_release_atom(http, &proxied_atom, t).await {
+                return Ok(release);
+            }
+        }
+
+        let direct_t = Some(Duration::from_secs(4));
+        match fetch_release_json(http, &web_latest_url, JSON_ACCEPT, direct_t).await {
+            Ok(release) => {
+                warn!(
+                    "checking latest release for {repo} via GitHub proxy failed ({}); direct fallback succeeded",
+                    first_err.detail
+                );
+                Ok(release)
+            }
+            Err(direct_err) => {
+                warn!(
+                    "checking latest release for {repo} failed (proxy=true): {}; direct fallback failed: {}",
+                    first_err.detail, direct_err.detail
+                );
+                let kind = first_err.kind;
+                Err(ReleaseLookupError { via_proxy: true, kind, detail: first_err.detail })
+            }
+        }
+    } else {
+        let first_err = match fetch_release_json(http, &api_url, GITHUB_API_ACCEPT, None).await {
+            Ok(release) => return Ok(release),
+            Err(err) => err,
+        };
+
+        let fallback_t = Some(Duration::from_secs(if first_err.transport { 5 } else { 10 }));
+        match fetch_release_json(http, &web_latest_url, JSON_ACCEPT, fallback_t).await {
+            Ok(release) => {
+                debug!(
+                    "checking latest release for {repo} via api.github.com failed ({}); web JSON fallback succeeded",
+                    first_err.detail
+                );
+                Ok(release)
+            }
+            Err(fallback_err) => {
+                warn!(
+                    "checking latest release for {repo} failed (proxy=false): {}; web fallback failed: {}",
+                    first_err.detail, fallback_err.detail
+                );
+                let kind = if fallback_err.kind == ReleaseErrorKind::NotFound {
+                    ReleaseErrorKind::NotFound
+                } else {
+                    first_err.kind
+                };
+                Err(ReleaseLookupError { via_proxy: false, kind, detail: first_err.detail })
+            }
+        }
+    }
+}
+
+async fn fetch_release_json(
+    http: &reqwest::Client,
+    url: &str,
+    accept: &str,
+    timeout: Option<std::time::Duration>,
+) -> Result<Release, AttemptError> {
+    let mut req = http.get(url).header(header::USER_AGENT, "monitor-hub").header(header::ACCEPT, accept);
+    if let Some(t) = timeout {
+        req = req.timeout(t);
+    }
+    let res = req.send().await.map_err(|e| AttemptError {
+        kind: ReleaseErrorKind::Unreachable,
+        transport: e.is_connect() || e.is_timeout(),
+        detail: format!("{url}: {e}"),
+    })?;
+    let status = res.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let kind = match code {
+            404 => ReleaseErrorKind::NotFound,
+            403 | 429 => ReleaseErrorKind::RateLimited,
+            _ => ReleaseErrorKind::HttpStatus(code),
+        };
+        return Err(AttemptError { kind, transport: false, detail: format!("{url}: HTTP {code}") });
+    }
+    let release: Release = res.json().await.map_err(|e| {
+        use ReleaseErrorKind as K;
+        let kind = if e.is_timeout() { K::Unreachable } else { K::InvalidResponse };
+        AttemptError { kind, transport: e.is_timeout(), detail: format!("{url}: {e}") }
+    })?;
+    if !path_segment(&release.tag_name) {
+        return Err(AttemptError {
+            kind: ReleaseErrorKind::InvalidResponse,
+            transport: false,
+            detail: format!("{url}: invalid tag {:?}", release.tag_name),
+        });
+    }
+    Ok(release)
+}
+
+async fn fetch_release_atom(
+    http: &reqwest::Client,
+    url: &str,
+    timeout: Option<std::time::Duration>,
+) -> Result<Release, AttemptError> {
+    let mut req = http
+        .get(url)
         .header(header::USER_AGENT, "monitor-hub")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await
+        .header(header::ACCEPT, "application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.1");
+    if let Some(t) = timeout {
+        req = req.timeout(t);
+    }
+    let res = req.send().await.map_err(|e| AttemptError {
+        kind: ReleaseErrorKind::Unreachable,
+        transport: e.is_connect() || e.is_timeout(),
+        detail: format!("{url}: {e}"),
+    })?;
+    let status = res.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let kind = match code {
+            404 => ReleaseErrorKind::NotFound,
+            403 | 429 => ReleaseErrorKind::RateLimited,
+            _ => ReleaseErrorKind::HttpStatus(code),
+        };
+        return Err(AttemptError { kind, transport: false, detail: format!("{url}: HTTP {code}") });
+    }
+    let body = res.text().await.map_err(|e| {
+        use ReleaseErrorKind as K;
+        let kind = if e.is_timeout() { K::Unreachable } else { K::InvalidResponse };
+        AttemptError { kind, transport: e.is_timeout(), detail: format!("{url}: {e}") }
+    })?;
+    let Some(tag_name) = parse_atom_latest_tag(&body) else {
+        return Err(AttemptError {
+            kind: ReleaseErrorKind::InvalidResponse,
+            transport: false,
+            detail: format!("{url}: no release tag in atom feed"),
+        });
+    };
+    Ok(Release { tag_name, assets: None })
 }
 
-#[derive(Deserialize)]
+/// Extracts the latest release tag from a GitHub `releases.atom` feed.
+///
+/// Prefers the first valid stable tag (without a `-` prerelease suffix) and
+/// falls back to the first valid entry when only prereleases exist.
+fn parse_atom_latest_tag(xml: &str) -> Option<String> {
+    if !xml.contains("<feed") {
+        return None;
+    }
+    let mut first_valid: Option<String> = None;
+    for entry in xml.split("<entry").skip(1) {
+        let entry = entry.split("</entry>").next().unwrap_or(entry);
+        // Inspect only the entry header before `<content`, so release notes
+        // linking to older tags cannot override the entry's own link.
+        let head = entry.split("<content").next().unwrap_or(entry);
+        let Some(tag) = atom_entry_tag(head) else { continue };
+        if !tag.contains('-') {
+            return Some(tag.to_owned());
+        }
+        first_valid.get_or_insert_with(|| tag.to_owned());
+    }
+    first_valid
+}
+
+fn atom_entry_tag(head: &str) -> Option<&str> {
+    for link in head.split("<link").skip(1) {
+        let Some((attrs, _)) = link.split_once('>') else { continue };
+        let Some(href) = extract_xml_attr(attrs, "href") else { continue };
+        let Some((_, rest)) = href.split_once("/releases/tag/") else { continue };
+        let tag = rest.split(['?', '#', '/']).next().unwrap_or("");
+        if path_segment(tag) {
+            return Some(tag);
+        }
+    }
+    None
+}
+
+fn extract_xml_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    for quote in ['"', '\''] {
+        let needle = format!("{name}={quote}");
+        let mut rest = attrs;
+        while let Some(pos) = rest.find(&needle) {
+            let boundary = pos == 0 || rest.as_bytes()[pos - 1].is_ascii_whitespace();
+            let after = &rest[pos + needle.len()..];
+            if boundary {
+                return after.split_once(quote).map(|(value, _)| value);
+            }
+            rest = after;
+        }
+    }
+    None
+}
+
+#[derive(Debug, Deserialize)]
 struct Release {
     tag_name: String,
     #[serde(default)]
-    assets: Vec<Asset>,
+    assets: Option<Vec<Asset>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct Asset {
     name: String,
 }
@@ -2383,16 +2681,32 @@ async fn latest_theme(app: &App, owner: &str, repo: &str) -> Result<Release, any
     use anyhow::Context;
 
     latest_release(app, &format!("{owner}/{repo}")).await.or_else(|e| {
-        let why = match e.status().map(|s| s.as_u16()) {
-            None if e.is_decode() => "GitHub 的回复无法识别，稍后再试",
-            // A private repository answers the same as a missing one.
-            Some(404) => "仓库不存在，或者还没有正式 release",
-            // Unauthenticated callers get 60 requests an hour per address.
-            Some(403 | 429) => "GitHub 限制了这台机器的请求次数，过一小时再试",
-            Some(_) => "GitHub 接口出错，稍后再试",
-            None => "hub 连不上 api.github.com，检查它的网络",
+        use ReleaseErrorKind as K;
+
+        const PROXY_HINT: &str = "换一个代理，或清空代理让 hub 直连";
+        const DIRECT_HINT: &str = "可在设置里填 GitHub 代理";
+
+        let why: std::borrow::Cow<'static, str> = if e.via_proxy {
+            match e.kind {
+                K::NotFound => "仓库不存在、还没有正式 release，或代理不支持此路径".into(),
+                K::RateLimited => "经 GitHub 代理查询被限流，换一个代理或稍后再试".into(),
+                K::InvalidResponse => format!("GitHub 代理返回的内容无法识别，{PROXY_HINT}").into(),
+                K::HttpStatus(code) => format!("经 GitHub 代理查询返回 HTTP {code}，{PROXY_HINT}").into(),
+                K::Unreachable => format!("经 GitHub 代理查询失败，{PROXY_HINT}").into(),
+            }
+        } else {
+            match e.kind {
+                K::InvalidResponse => "GitHub 的回复无法识别，稍后再试".into(),
+                // A private repository answers the same as a missing one.
+                K::NotFound => "仓库不存在，或者还没有正式 release".into(),
+                // Unauthenticated callers get 60 requests an hour per address.
+                K::RateLimited => format!("GitHub 限制了请求次数，{DIRECT_HINT}或过一小时再试").into(),
+                K::HttpStatus(_) => "GitHub 接口出错，稍后再试".into(),
+                K::Unreachable => format!("hub 连不上 GitHub，{DIRECT_HINT}或检查网络").into(),
+            }
         };
-        Err(e).context(crate::Shown(format!("读不到 {owner}/{repo} 的最新 release：{why}")))
+        Err(anyhow::anyhow!(e.detail))
+            .context(crate::Shown(format!("读不到 {owner}/{repo} 的最新 release：{why}")))
     })
 }
 
@@ -2411,16 +2725,15 @@ async fn fetch_theme(
     if !path_segment(tag) {
         refuse!("release 的 tag {tag:?} 不能出现在下载地址里");
     }
-    // Checked here rather than by downloading and reading a 404: the asset name is
-    // the contract, and stating so is the entire error message.
-    if !release.assets.iter().any(|asset| asset.name == ARCHIVE) {
+    // Checked here when the release came from the API with its asset list: the
+    // asset name is the contract, and stating so is the entire error message.
+    // Fallback lookups omit the list and check HTTP 404 on the download below.
+    if release.assets.as_ref().is_some_and(|assets| !assets.iter().any(|asset| asset.name == ARCHIVE)) {
         refuse!("release {tag} 里没有 {ARCHIVE}");
     }
 
-    // Through the panel's GitHub proxy when one is configured, the archive being
-    // the part a blocked network cannot reach. The API call in `latest_theme` is
-    // not proxied: most proxies front only releases, and a hub that cannot read
-    // the tag still has the upload path.
+    // Through the panel's GitHub proxy when one is configured, matching
+    // `latest_theme`.
     let direct = format!("https://github.com/{owner}/{repo}/releases/download/{tag}/{ARCHIVE}");
     let url = crate::proxied(app, direct.clone());
     let proxy = url != direct;
@@ -2441,8 +2754,11 @@ async fn fetch_theme(
         .timeout(std::time::Duration::from_secs(75))
         .send()
         .await
-        .and_then(reqwest::Response::error_for_status)
         .with_context(unreachable)?;
+    if response.status() == StatusCode::NOT_FOUND && release.assets.is_none() {
+        refuse!("release {tag} 里没有 {ARCHIVE}");
+    }
+    let response = response.error_for_status().with_context(unreachable)?;
     // The transfer stops at Content-Length, so checking it checks the body: a
     // header understating the archive cannot make more arrive. GitHub always
     // sends one; a proxy that omits it is refused rather than read unbounded.
@@ -2753,12 +3069,17 @@ pub async fn save_settings(
             }
             continue;
         }
+        let proxy_changed = key == "github_proxy"
+            && crate::github_proxy(&app).as_deref().unwrap_or("") != value.trim().trim_end_matches('/');
         let saved = match key.as_str() {
             "github_allowed_users" => app.db.set_github_allowed(value),
             _ => app.db.set(key, crate::notify::stored(key, value)),
         };
         if let Err(e) = saved {
             return fail(e);
+        }
+        if proxy_changed {
+            *app.releases.lock().unwrap_or_else(|e| e.into_inner()) = crate::Releases::default();
         }
     }
     let public = map.get("route_public_retest").and_then(Value::as_bool);
@@ -2842,6 +3163,7 @@ mod tests {
             read_at,
             hub: hub.into(),
             agent: agent.into(),
+            error: String::new(),
         };
         assert!(!fresh_enough(&crate::Releases::default(), now), "nothing has been read yet");
         assert!(fresh_enough(&read(now - 5 * 3600, "1.2.0", "1.1.0"), now));
@@ -2852,6 +3174,306 @@ mod tests {
             !fresh_enough(&read(now + 3600, "1.2.0", "1.1.0"), now),
             "read before the clock was set back"
         );
+    }
+
+    #[test]
+    fn parse_atom_latest_tag_prefers_stable_and_validates_tags() {
+        let atom = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <link rel="alternate" href="https://github.com/Apparux/monitor/releases"/>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/Apparux/monitor/releases/tag/v1.8.0-rc.1"/>
+    <title>v1.8.0-rc.1</title>
+    <content type="html">&lt;a href="https://github.com/Apparux/monitor/releases/tag/v0.1.0"&gt;old&lt;/a&gt;</content>
+  </entry>
+  <entry>
+    <link rel="alternate" data-href="https://github.com/Apparux/monitor/releases/tag/v9.9.9" href='https://github.com/Apparux/monitor/releases/tag/v1.7.2?ref=feed'/>
+    <title>Release 1.7.2</title>
+  </entry>
+</feed>"#;
+        assert_eq!(parse_atom_latest_tag(atom).as_deref(), Some("v1.7.2"));
+
+        let prerelease_only = r#"<feed>
+  <entry><link href="https://github.com/o/r/releases/tag/v0.2.0-beta.1"/></entry>
+  <entry><link href="https://github.com/o/r/releases/tag/v0.1.0-alpha.1"/></entry>
+</feed>"#;
+        assert_eq!(parse_atom_latest_tag(prerelease_only).as_deref(), Some("v0.2.0-beta.1"));
+
+        let invalid_then_valid = r#"<feed>
+  <entry><link href="https://github.com/o/r/releases/tag/.."/></entry>
+  <entry><link href="https://github.com/o/r/releases/tag/bad%20tag"/></entry>
+  <entry><link href="https://github.com/o/r/releases/tag/v9.9.9"</entry>
+  <entry><link href="https://github.com/o/r/releases/tag/v1.4.2"/></entry>
+</feed>"#;
+        assert_eq!(parse_atom_latest_tag(invalid_then_valid).as_deref(), Some("v1.4.2"));
+
+        let html = r#"<html><a href="https://github.com/o/r/releases/tag/v1.0.0">x</a></html>"#;
+        assert_eq!(parse_atom_latest_tag(html), None);
+    }
+
+    async fn spawn_mock_http(router: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{addr}"), task)
+    }
+
+    fn local_http_client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn saving_github_proxy_invalidates_release_cache_only_when_changed() {
+        let app = std::sync::Arc::new(app());
+        let seed = |app: &App| {
+            *app.releases.lock().unwrap() = crate::Releases {
+                read_at: Utc::now().timestamp(),
+                hub: "1.7.2".into(),
+                agent: "1.4.2".into(),
+                error: String::new(),
+            };
+        };
+
+        seed(&app);
+        let r = save_settings(
+            Admin,
+            State(app.clone()),
+            HeaderMap::new(),
+            Json(json!({"site_name": "Monitor", "github_proxy": ""})),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_ne!(app.releases.lock().unwrap().read_at, 0, "unchanged empty proxy keeps cache");
+
+        let r = save_settings(
+            Admin,
+            State(app.clone()),
+            HeaderMap::new(),
+            Json(json!({"github_proxy": "https://gh-proxy.org/"})),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(app.releases.lock().unwrap().read_at, 0, "setting a proxy clears cache");
+
+        seed(&app);
+        let r = save_settings(
+            Admin,
+            State(app.clone()),
+            HeaderMap::new(),
+            Json(json!({"github_proxy": "https://gh-proxy.org"})),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_ne!(app.releases.lock().unwrap().read_at, 0, "normalized identical proxy keeps cache");
+
+        let r = save_settings(
+            Admin,
+            State(app.clone()),
+            HeaderMap::new(),
+            Json(json!({"github_proxy": "http://insecure.example"})),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_ne!(app.releases.lock().unwrap().read_at, 0, "rejected save keeps cache");
+
+        let r = save_settings(
+            Admin,
+            State(app.clone()),
+            HeaderMap::new(),
+            Json(json!({"github_proxy": "https://other-proxy.example"})),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(app.releases.lock().unwrap().read_at, 0, "changing proxy clears cache");
+    }
+
+    #[tokio::test]
+    async fn versions_endpoint_honors_refresh_and_cooldown_via_proxy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let mock = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let path = uri.path();
+                if path.contains(crate::HUB_REPO) {
+                    Json(json!({"tag_name": "v1.8.0", "assets": []})).into_response()
+                } else if path.contains(crate::AGENT_REPO) {
+                    Json(json!({"tag_name": "v1.5.0", "assets": []})).into_response()
+                } else {
+                    StatusCode::NOT_FOUND.into_response()
+                }
+            }
+        });
+        let (proxy_url, server) = spawn_mock_http(mock).await;
+
+        let mut state = app();
+        state.http = local_http_client();
+        state.db.set("github_proxy", &proxy_url).unwrap();
+        let app = std::sync::Arc::new(state);
+
+        let Json(first) = versions(Admin, State(app.clone()), Query(VersionQuery::default())).await;
+        assert_eq!(first["hub_latest"], "1.8.0");
+        assert_eq!(first["agent_latest"], "1.5.0");
+        assert_eq!(first["proxy_configured"], true);
+        assert_eq!(first["error"], "");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        let refresh = || Query(VersionQuery { refresh: Some("1".into()) });
+
+        // Within cooldown, explicit refresh still serves the cached answer.
+        let _ = versions(Admin, State(app.clone()), refresh()).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "refresh within cooldown uses cache");
+
+        // Past cooldown (but still inside RELEASES_FRESH), refresh bypasses cache.
+        app.releases.lock().unwrap().read_at -= RELEASES_REFRESH_COOLDOWN + 1;
+        let _ = versions(Admin, State(app.clone()), Query(VersionQuery::default())).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "normal call stays cached");
+
+        let _ = versions(Admin, State(app.clone()), refresh()).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 4, "refresh past cooldown queries again");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn versions_does_not_cache_result_if_proxy_changed_mid_flight() {
+        let mut state = app();
+        state.http = local_http_client();
+        let app = std::sync::Arc::new(state);
+
+        let shared = app.clone();
+        let router = axum::Router::new().fallback(move || {
+            let shared = shared.clone();
+            async move {
+                shared.db.set("github_proxy", "https://switched.example").unwrap();
+                Json(json!({"tag_name": "v1.0.0", "assets": []})).into_response()
+            }
+        });
+        let (proxy_url, server) = spawn_mock_http(router).await;
+        app.db.set("github_proxy", &proxy_url).unwrap();
+
+        let Json(resp) = versions(Admin, State(app.clone()), Query(VersionQuery::default())).await;
+        assert_eq!(resp["hub_latest"], "1.0.0");
+        assert_eq!(resp["proxy_configured"], true);
+        let read_at = app.releases.lock().unwrap().read_at;
+        assert_eq!(read_at, 0, "mid-flight proxy change must not cache stale lookup");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn latest_release_proxy_order_and_fallbacks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let http = local_http_client();
+
+        // 1. Proxy serves API JSON directly: preserves assets and skips web/atom/direct.
+        let direct_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let d = direct_hits.clone();
+        let direct_router = axum::Router::new().fallback(move || {
+            let d = d.clone();
+            async move {
+                d.fetch_add(1, Ordering::SeqCst);
+                Json(json!({"tag_name": "v0.0.1"})).into_response()
+            }
+        });
+        let (direct_url, direct_srv) = spawn_mock_http(direct_router).await;
+
+        let proxy_api_router = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+            if uri.path().contains("/repos/owner/repo/releases/latest") {
+                let body = json!({"tag_name": "v2.0.0", "assets": [{"name": "theme.tar.gz"}]});
+                Json(body).into_response()
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            }
+        });
+        let (proxy_api_url, proxy_api_srv) = spawn_mock_http(proxy_api_router).await;
+        let p = Some(proxy_api_url.as_str());
+        let rel = latest_release_from(&http, p, &direct_url, &direct_url, "owner/repo").await.unwrap();
+        assert_eq!(rel.tag_name, "v2.0.0");
+        assert_eq!(rel.assets.as_ref().map(Vec::len), Some(1));
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 0);
+        proxy_api_srv.abort();
+
+        // 2. Proxy blocks API (403), serves HTML landing page on /releases/latest (like gh-proxy),
+        //    and serves valid Atom on /releases.atom.
+        let proxy_atom_router = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+            let p = uri.path();
+            if p.contains("/repos/") {
+                StatusCode::FORBIDDEN.into_response()
+            } else if p.ends_with("/releases/latest") {
+                let html = "<!DOCTYPE html><html>proxy home</html>";
+                ([(header::CONTENT_TYPE, "text/html")], html).into_response()
+            } else if p.ends_with("/releases.atom") {
+                let feed = concat!(
+                    r#"<feed><entry><link href="https://github.com/owner/repo/releases/tag/v2.1.0-rc.1"/>"#,
+                    r#"</entry><entry><link href="https://github.com/owner/repo/releases/tag/v2.0.1"/>"#,
+                    r#"</entry></feed>"#
+                );
+                ([(header::CONTENT_TYPE, "application/atom+xml")], feed).into_response()
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            }
+        });
+        let (proxy_atom_url, proxy_atom_srv) = spawn_mock_http(proxy_atom_router).await;
+        let p = Some(proxy_atom_url.as_str());
+        let rel = latest_release_from(&http, p, &direct_url, &direct_url, "owner/repo").await.unwrap();
+        assert_eq!(rel.tag_name, "v2.0.1");
+        assert!(rel.assets.is_none());
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 0);
+        proxy_atom_srv.abort();
+        direct_srv.abort();
+
+        // 3. Dead proxy (connection refused) falls back directly to web JSON (including 302 redirect).
+        let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_url = format!("http://{}", unused.local_addr().unwrap());
+        drop(unused);
+
+        let web_router = axum::Router::new().fallback(|uri: axum::http::Uri, h: HeaderMap| async move {
+            let accepts_json = h
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|a| a.contains("application/json"));
+            if uri.path() == "/owner/repo/releases/latest" {
+                let loc = [(header::LOCATION, "/owner/repo/releases/tag/v1.7.2")];
+                (StatusCode::FOUND, loc).into_response()
+            } else if uri.path() == "/owner/repo/releases/tag/v1.7.2" && accepts_json {
+                Json(json!({"tag_name": "v1.7.2"})).into_response()
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            }
+        });
+        let (web_url, web_srv) = spawn_mock_http(web_router).await;
+        let p = Some(dead_url.as_str());
+        let rel = latest_release_from(&http, p, &dead_url, &web_url, "owner/repo").await.unwrap();
+        assert_eq!(rel.tag_name, "v1.7.2");
+        assert!(rel.assets.is_none());
+
+        // 4. Dead proxy AND dead direct blames the proxy.
+        let err = latest_release_from(&http, p, &dead_url, &dead_url, "owner/repo").await.unwrap_err();
+        assert!(err.via_proxy);
+        assert_eq!(err.kind, ReleaseErrorKind::Unreachable);
+
+        // 5. Direct mode: API rate-limited (403) falls back to web JSON and succeeds.
+        let rl_router = axum::Router::new().fallback(|| async { StatusCode::FORBIDDEN });
+        let (rl_api, rl_srv) = spawn_mock_http(rl_router).await;
+        let rel = latest_release_from(&http, None, &rl_api, &web_url, "owner/repo").await.unwrap();
+        assert_eq!(rel.tag_name, "v1.7.2");
+        assert!(rel.assets.is_none());
+        rl_srv.abort();
+        web_srv.abort();
+
+        // 6. Invalid tag from API is rejected rather than accepted.
+        let bad_router = axum::Router::new().fallback(|| async { Json(json!({"tag_name": "../evil"})) });
+        let (bad_api, bad_srv) = spawn_mock_http(bad_router).await;
+        let err = latest_release_from(&http, None, &bad_api, &dead_url, "owner/repo").await.unwrap_err();
+        assert!(!err.via_proxy);
+        assert_eq!(err.kind, ReleaseErrorKind::InvalidResponse);
+        bad_srv.abort();
     }
 
     fn app_with_site(site: &str) -> App {

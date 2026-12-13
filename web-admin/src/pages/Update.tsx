@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react"
-import { ChevronRight, Copy } from "lucide-react"
+import { useCallback, useEffect, useRef, useState } from "react"
+import { ChevronRight, Copy, RefreshCw } from "lucide-react"
 import { toast } from "sonner"
 
 import { Badge } from "@/components/ui/badge"
@@ -18,6 +18,8 @@ export type Versions = {
   hub_repo?: string
   agent_repo?: string
   notice: boolean
+  proxy_configured?: boolean
+  error?: string
 }
 
 /**
@@ -25,14 +27,33 @@ export type Versions = {
  * the answer for six hours, so this costs a GitHub lookup a few times a day at
  * most, and nothing at all while nobody opens the panel.
  *
- * A hub that cannot reach github.com answers with empty latest fields, which
- * render as no update rather than as an error.
+ * A hub that cannot reach GitHub (directly or through its GitHub proxy) answers
+ * with empty latest fields, which render as no update rather than as an error.
  */
 export function useVersions() {
   const [versions, setVersions] = useState<Versions | null>(null)
-  const load = useCallback(() => api<Versions>("/version").then(setVersions).catch(() => {}), [])
-  useEffect(() => { load() }, [load])
-  return { versions, reload: load }
+  const [checking, setChecking] = useState(false)
+  const reqId = useRef(0)
+  const reload = useCallback(async (refresh = false) => {
+    const id = ++reqId.current
+    setChecking(true)
+    try {
+      const next = await api<Versions>(refresh ? "/version?refresh=1" : "/version")
+      if (id === reqId.current) setVersions(next)
+      return next
+    } finally {
+      if (id === reqId.current) setChecking(false)
+    }
+  }, [])
+  useEffect(() => {
+    const id = ++reqId.current
+    api<Versions>("/version")
+      .then((next) => {
+        if (id === reqId.current) setVersions(next)
+      })
+      .catch(() => {})
+  }, [])
+  return { versions, checking, reload }
 }
 
 const releaseUrl = (repo: string, version: string) => `https://github.com/${repo}/releases/tag/v${version}`
@@ -65,9 +86,10 @@ function byVersion(nodes: Node[]): [string, Node[]][] {
  * The hub card names the release alone: how to take it depends on how the hub
  * was installed, script or container, which the hub cannot tell.
  */
-export function Update({ versions, reload, nodes, site, refusal }: {
+export function Update({ versions, checking, reload, nodes, site, refusal }: {
   versions: Versions | null
-  reload: () => void
+  checking: boolean
+  reload: (refresh?: boolean) => Promise<Versions>
   nodes: Node[]
   site: string
   refusal: string
@@ -78,13 +100,23 @@ export function Update({ versions, reload, nodes, site, refusal }: {
   const offline = outdated.filter((n) => !n.online).length
   const upgrade = refusal ? "" : upgradeCommand(site)
   const unreachable = !versions.hub_latest && !versions.agent_latest
+  const partial = !unreachable && (!versions.hub_latest || !versions.agent_latest)
+  const missing = unreachable || partial
+  const missingPrefix = unreachable
+    ? "查不到最新版本："
+    : `部分版本查询失败（${!versions.hub_latest ? "hub" : "agent"} 查不到最新版本）：`
+  const missingDetail =
+    versions.error
+    || (versions.proxy_configured
+      ? "经当前 GitHub 代理查询失败，可在「设置 → GitHub 代理」更换代理，或清空后直连。"
+      : "这台 hub 连不上 GitHub，可在「设置 → GitHub 代理」配置镜像（如 https://gh-proxy.org），或为 hub 进程设置 HTTPS_PROXY。")
 
   // Applied on the spot: one switch, and the navigation changes with it.
   async function setNotice(on: boolean) {
     setSaving(true)
     try {
       await api("/settings", { method: "PUT", body: JSON.stringify({ update_notice: on ? "on" : "off" }) })
-      reload()
+      await reload().catch(() => {})
     } catch (e) {
       toast.error((e as Error).message)
     } finally {
@@ -92,12 +124,31 @@ export function Update({ versions, reload, nodes, site, refusal }: {
     }
   }
 
+  async function recheck() {
+    try {
+      await reload(true)
+    } catch (e) {
+      toast.error((e as Error).message)
+    }
+  }
+
   return (
     <div className="space-y-4">
-      {unreachable && (
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-xs text-muted-foreground">
+          {versions.proxy_configured ? "当前通过已配置的 GitHub 代理检查更新" : "当前直连 GitHub 检查更新"}
+        </p>
+        <Button size="sm" variant="outline" disabled={checking} onClick={recheck}>
+          <RefreshCw className={`size-3.5 ${checking ? "animate-spin" : ""}`} />
+          {checking ? "检查中…" : "重新检查"}
+        </Button>
+      </div>
+
+      {missing && (
         <Card className="p-5">
           <p className="text-sm text-muted-foreground">
-            查不到最新版本：这台 hub 连不上 api.github.com。GitHub 代理不作用于这一项。
+            {missingPrefix}
+            {missingDetail}
           </p>
         </Card>
       )}
@@ -129,8 +180,8 @@ export function Update({ versions, reload, nodes, site, refusal }: {
               : "查不到版本"}
           </span>
         </div>
-        {/* Also where the lookup failed: the command does not depend on it, and a
-            hub that fetches agents through the GitHub proxy cannot read tags. */}
+        {/* Also shown when the lookup failed: the upgrade command does not depend
+            on reading the latest tag from GitHub first. */}
         {(outdated.length > 0 || !versions.agent_latest) && (
           <>
             <p className="text-xs leading-relaxed text-muted-foreground">

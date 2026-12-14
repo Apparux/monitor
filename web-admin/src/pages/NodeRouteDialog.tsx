@@ -19,10 +19,15 @@ import {
   api,
   CARRIER_LABELS,
   DEFAULT_ROUTE_REGION,
+  formatRouteLabel,
+  formatRouteTooltip,
+  isUnknownRoute,
   normalizeNodeRouteDetail,
   ROUTE_CARRIERS,
   ROUTE_FAMILIES,
   routeBadgeClass,
+  UNKNOWN_ROUTE_BADGE_TEXT,
+  UNKNOWN_ROUTE_DESCRIPTION,
   type Node,
   type NodeRouteDetail,
   type RouteCarrier,
@@ -206,9 +211,9 @@ export function NodeRouteDialog({
             <div className="grid gap-3 sm:grid-cols-2">
               {SLOTS.map(({ carrier, family }) => {
                 const item = bySlot.get(`${carrier}:${family}`)
-                const routeText = item?.route
-                  ? `${item.route}${item.inferred ? "*" : ""}`
-                  : null
+                const routeLabel = formatRouteLabel(item)
+                const isUnknown = isUnknownRoute(item?.route)
+                const tooltip = formatRouteTooltip(item, carrier, family)
                 const hops = item?.hops ?? []
                 return (
                   <div
@@ -219,20 +224,20 @@ export function NodeRouteDialog({
                       <span className="text-sm font-medium">
                         {slotTitle(region, carrier, family)}
                       </span>
-                      {routeText ? (
-                        <Badge
-                          variant="outline"
-                          className={`font-medium ${routeBadgeClass(item?.route)}`}
-                          title={item?.inferred ? "依据特征推断" : undefined}
-                        >
-                          {routeText}
-                        </Badge>
-                      ) : (
-                        <Badge variant="outline" className="font-normal text-muted-foreground">
-                          无结果
-                        </Badge>
-                      )}
+                      <Badge
+                        variant="outline"
+                        className={`${routeLabel && !isUnknown ? "font-medium" : "font-normal"} ${routeBadgeClass(item?.route)}`}
+                        title={tooltip}
+                      >
+                        {routeLabel ?? UNKNOWN_ROUTE_BADGE_TEXT}
+                      </Badge>
                     </div>
+
+                    {isUnknown && (
+                      <p className="text-xs text-muted-foreground">
+                        {UNKNOWN_ROUTE_DESCRIPTION}
+                      </p>
+                    )}
 
                     {item?.error && (
                       <div className="flex items-start gap-1.5 rounded-md border border-destructive/25 bg-destructive/5 px-2.5 py-1.5 text-xs text-destructive">

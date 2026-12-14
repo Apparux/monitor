@@ -16,14 +16,19 @@ import {
   api,
   byName,
   CARRIER_SHORT_LABELS,
+  formatRouteLabel,
+  formatRouteTooltip,
   groupsOf,
+  hasRouteFamilyEntries,
   inGroup,
   keepOrder,
   ROUTE_CARRIERS,
   routeBadgeClass,
   shortAddress,
+  UNKNOWN_ROUTE_BADGE_TEXT,
   type Node,
   type NodeRouteSummary,
+  type RouteFamily,
   type Source,
 } from "@/lib/api"
 import { uninstallCommand } from "@/lib/commands"
@@ -141,6 +146,12 @@ type RowProps = {
 // run, so a row left as it was holds no stale ones.
 const NodeRow = memo(
   function NodeRow(p: RowProps) {
+    const activeRouteFamily: RouteFamily | null = hasRouteFamilyEntries(p.route?.v4)
+      ? "v4"
+      : hasRouteFamilyEntries(p.route?.v6)
+        ? "v6"
+        : null
+    const routeFamilyMap = activeRouteFamily ? p.route?.[activeRouteFamily] : null
     return (
       <TableRow data-id={p.id} data-dragging={p.dragged} className={p.rowClass}>
         {/* Wraps: under the cell's default nowrap, one long name would
@@ -184,24 +195,25 @@ const NodeRow = memo(
                   ))}
                 </div>
               )}
-              {p.route && (p.route.v4 || p.route.v6) && (
+              {activeRouteFamily && routeFamilyMap && (
                 <button
                   type="button"
                   onClick={() => p.events.open("route", p.id)}
+                  aria-label="查看完整回程线路与跳点"
                   title="查看完整回程线路与跳点"
                   className="mt-1 flex flex-wrap items-center gap-1 text-left transition-opacity hover:opacity-80"
                 >
                   {ROUTE_CARRIERS.map((carrier) => {
-                    const familyMap = p.route?.v4 ?? p.route?.v6
-                    const entry = familyMap?.[carrier]
-                    if (!entry?.route) return null
-                    const label = `${entry.route}${entry.inferred ? "*" : ""}`
+                    const entry = routeFamilyMap[carrier]
+                    const label = formatRouteLabel(entry)
+                    const displayText = label ?? UNKNOWN_ROUTE_BADGE_TEXT
                     return (
                       <span
                         key={carrier}
-                        className={`inline-flex items-center rounded border px-1 py-0 text-[10px] leading-4 font-medium ${routeBadgeClass(entry.route)}`}
+                        title={formatRouteTooltip(entry, carrier, activeRouteFamily)}
+                        className={`inline-flex items-center rounded border px-1 py-0 text-[10px] leading-4 font-medium whitespace-nowrap ${routeBadgeClass(entry?.route)}`}
                       >
-                        {CARRIER_SHORT_LABELS[carrier]} {label}
+                        {CARRIER_SHORT_LABELS[carrier]} {displayText}
                       </span>
                     )
                   })}

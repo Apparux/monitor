@@ -13,13 +13,17 @@ import {
   configValues,
   currentIface,
   fits,
+  formatRouteLabel,
+  formatRouteTooltip,
   gbOf,
   GIB,
   groupsOf,
+  hasRouteFamilyEntries,
   ifaceChoice,
   ifaceSpec,
   inGroup,
   isRoutePublicRetestEnabled,
+  isUnknownRoute,
   keepOrder,
   loopbackOrigin,
   normalizeNodeRouteDetail,
@@ -337,3 +341,56 @@ assert.ok(routeBadgeClass("CMIN2").includes("cyan"))
 assert.ok(routeBadgeClass("163").includes("blue"))
 assert.ok(routeBadgeClass("4837").includes("red"))
 assert.ok(routeBadgeClass("unknown").includes("zinc"))
+assert.ok(routeBadgeClass(null).includes("zinc"))
+
+// Route labels omit trailing `*` for inferred entries and unify unknown to `—`.
+assert.equal(isUnknownRoute("unknown"), true)
+assert.equal(isUnknownRoute(" UNKNOWN "), true)
+assert.equal(isUnknownRoute("CN2 GIA"), false)
+assert.equal(isUnknownRoute(null), false)
+
+assert.equal(formatRouteLabel({ route: "CN2 GIA" }), "CN2 GIA")
+assert.equal(formatRouteLabel({ route: " 4837 " }), "4837")
+assert.equal(formatRouteLabel({ route: "unknown" }), "—")
+assert.equal(formatRouteLabel({ route: " UNKNOWN " }), "—")
+assert.equal(formatRouteLabel({ route: null }), null)
+assert.equal(formatRouteLabel({ route: "   " }), null)
+assert.equal(formatRouteLabel(null), null)
+
+assert.equal(
+  formatRouteTooltip({ route: "CN2 GIA", inferred: true }, "ct", "v4"),
+  "电信 V4 回程：CN2 GIA（依据骨干特征推断）",
+)
+assert.equal(
+  formatRouteTooltip({ route: "9929", inferred: false }, "cu", "v6"),
+  "联通 V6 回程：9929",
+)
+assert.equal(
+  formatRouteTooltip({ route: "unknown", inferred: false }, "ct", "v4"),
+  "电信 V4 回程：已到达目标，未识别骨干线路",
+)
+assert.equal(
+  formatRouteTooltip({ route: "UNKNOWN", inferred: true }, "cm", "v6"),
+  "移动 V6 回程：已到达目标，未识别骨干线路",
+)
+assert.equal(
+  formatRouteTooltip({ route: null, inferred: false }, "ct", "v4"),
+  "电信 V4 暂无回程结果",
+)
+assert.equal(
+  formatRouteTooltip({ route: null, inferred: false, error: "timeout" }, "cm", "v4"),
+  "移动 V4 回程检测失败：timeout",
+)
+assert.equal(formatRouteTooltip(null, "ct", "v4"), "电信 V4 暂无回程结果")
+
+assert.equal(hasRouteFamilyEntries(null), false)
+assert.equal(hasRouteFamilyEntries({ ct: { route: null, inferred: false } }), false)
+assert.equal(
+  hasRouteFamilyEntries({
+    ct: { route: null, inferred: false },
+    cu: { route: "4837", inferred: true },
+    cm: { route: "CMI", inferred: true },
+  }),
+  true,
+)
+assert.equal(hasRouteFamilyEntries({ ct: { route: "unknown", inferred: false } }), true)

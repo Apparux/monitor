@@ -213,6 +213,44 @@ export function isRouteFamily(v: unknown): v is RouteFamily {
   return v === "v4" || v === "v6"
 }
 
+export const UNKNOWN_ROUTE_BADGE_TEXT = "—"
+export const UNKNOWN_ROUTE_DESCRIPTION = "已到达目标，未识别骨干线路"
+
+export function isUnknownRoute(route: string | null | undefined): boolean {
+  return (route ?? "").trim().toUpperCase() === "UNKNOWN"
+}
+
+export function formatRouteLabel(
+  entry: Pick<NodeRouteEntry, "route"> | null | undefined,
+): string | null {
+  const name = entry?.route?.trim()
+  if (!name) return null
+  if (isUnknownRoute(name)) return UNKNOWN_ROUTE_BADGE_TEXT
+  return name
+}
+
+export function formatRouteTooltip(
+  entry: (Pick<NodeRouteEntry, "route" | "inferred"> & { error?: string | null }) | null | undefined,
+  carrier?: RouteCarrier,
+  family?: RouteFamily,
+): string {
+  const prefix = carrier && family ? `${CARRIER_LABELS[carrier]} ${family.toUpperCase()} ` : ""
+  const name = entry?.route?.trim()
+  if (!name) {
+    const error = entry?.error?.trim()
+    return error ? `${prefix}回程检测失败：${error}` : `${prefix}暂无回程结果`
+  }
+  if (isUnknownRoute(name)) {
+    return `${prefix}回程：${UNKNOWN_ROUTE_DESCRIPTION}`
+  }
+  return `${prefix}回程：${name}${entry?.inferred ? "（依据骨干特征推断）" : ""}`
+}
+
+export function hasRouteFamilyEntries(familyMap: NodeRouteFamilyMap | null | undefined): boolean {
+  if (!familyMap) return false
+  return ROUTE_CARRIERS.some((carrier) => Boolean(familyMap[carrier]?.route?.trim()))
+}
+
 /** Route badge color tokens strictly matching docs/route-probe-contract.md. */
 export function routeBadgeClass(route: string | null | undefined): string {
   const r = (route ?? "").trim().toUpperCase()

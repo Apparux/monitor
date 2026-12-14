@@ -8,16 +8,95 @@ import { createRoot } from "react-dom/client"
 import { TooltipProvider } from "./components/ui/tooltip"
 import { NodeRouteDialog } from "./pages/NodeRouteDialog"
 import { NodeForm, TagsDialog } from "./pages/NodeDialogs"
+import { Nodes } from "./pages/Nodes"
 import { SettingsTab } from "./pages/Settings"
 import { Update } from "./pages/Update"
 import { Toaster } from "sonner"
 import "./index.css"
 const root = createRoot(document.getElementById("root"))
-const node = { id: 1, name: "测试节点", online: true, route: null, tags: ["已有"], traffic_reset_day: 1,
-  traffic_base: 1000, billing_cycle: "1m", price: 0, currency: "USD", group: "", country: "CN" }
+const node = { id: 1, name: "测试节点", public: true, online: true, last_seen_ago: 0, route: null, tags: ["已有"],
+  traffic_reset_day: 1, traffic_base: 1000, traffic_limit: 0, month_used: 0, billing_cycle: "1m",
+  price: 0, currency: "USD", expires_at: null, expires_in: null, group: "", country: "CN", addresses: [] }
+const routeNodes = [
+  {
+    ...node,
+    id: 10,
+    name: "Premium_CN2",
+    route: {
+      tested_at: 1765359000,
+      region: "福建",
+      pending: false,
+      can_retest: true,
+      v4: {
+        ct: { route: "CN2 GIA", inferred: true },
+        cu: { route: "9929", inferred: false },
+        cm: { route: "CMIN2", inferred: true },
+      },
+      v6: null,
+    },
+  },
+  {
+    ...node,
+    id: 11,
+    name: "TencentCloud_Edu",
+    route: {
+      tested_at: 1765359000,
+      region: "福建",
+      pending: false,
+      can_retest: true,
+      v4: {
+        ct: { route: "unknown", inferred: false },
+        cu: { route: "4837", inferred: true },
+        cm: { route: "CMI", inferred: true },
+      },
+      v6: null,
+    },
+  },
+  {
+    ...node,
+    id: 12,
+    name: "AliYun_99",
+    route: {
+      tested_at: 1765359000,
+      region: "福建",
+      pending: false,
+      can_retest: true,
+      v4: {
+        ct: { route: null, inferred: false },
+        cu: { route: "4837", inferred: true },
+        cm: { route: "CMI", inferred: true },
+      },
+      v6: null,
+    },
+  },
+  {
+    ...node,
+    id: 13,
+    name: "V6_Only",
+    route: {
+      tested_at: 1765359000,
+      region: "福建",
+      pending: false,
+      can_retest: true,
+      v4: null,
+      v6: {
+        ct: { route: "163", inferred: true },
+        cu: { route: null, inferred: false },
+        cm: { route: "unknown", inferred: false },
+      },
+    },
+  },
+  {
+    ...node,
+    id: 14,
+    name: "NoRoute_Node",
+    route: null,
+  },
+]
 const props = { node, nodes: [node], onClose: () => root.render(null), onRetested() {}, onSaved() {} }
 const versions = { hub: "1.7.0", hub_latest: "1.7.1", agent_latest: "1.4.1", notice: true }
 const pages = { route: NodeRouteDialog, edit: NodeForm, tags: TagsDialog, settings: SettingsTab,
+  nodes: () => <Nodes nodes={routeNodes} refresh={() => {}} site="https://hub.example.com" refusal="" />,
   legacy: () => <Update versions={versions} nodes={[{ ...node, agent_version: "1.4.0" }]} site="https://hub.example.com" refusal="" /> }
 window.show = name => {
   const Page = pages[name]
@@ -50,6 +129,7 @@ test("首测超时、重开、标签草稿和回程目标提交", async (t) => {
   const writes = []
   let holdWrite
   let readStatus = 200
+  let customRouteDetail = null
   let settings = { route_public_retest: false, route_target_overrides: null, timezones: [] }
   await page.route("**/api/**", (route) => {
     const request = route.request()
@@ -64,6 +144,7 @@ test("首测超时、重开、标签草稿和回程目标提交", async (t) => {
     }
     if (request.url().endsWith("/route")) {
       reads++
+      if (customRouteDetail) return route.fulfill({ json: customRouteDetail })
       return route.fulfill({ json: { tested_at: null, results: [], pending, pending_request_id: pending ? "manual" : null } })
     }
     return route.fulfill({ status: readStatus, json: settings })
@@ -162,5 +243,85 @@ test("首测超时、重开、标签草稿和回程目标提交", async (t) => {
   await page.getByText("待升级的节点", { exact: true }).click()
   await page.getByText("测试节点", { exact: true }).waitFor()
   assert.equal(await page.getByRole("link", { name: "发布说明" }).count(), 0)
+
+  // Nodes table route badges: no `*` suffix, `unknown` -> `—`, 3-carrier slot alignment on partial failure.
+  customRouteDetail = {
+    tested_at: 1765359000,
+    region: "福建",
+    pending: false,
+    can_retest: true,
+    results: [
+      { carrier: "ct", family: "v4", route: "CN2 GIA", inferred: true, hops: ["59.43.1.1"], error: null },
+      { carrier: "cu", family: "v4", route: "unknown", inferred: false, hops: ["10.0.0.1"], error: null },
+      { carrier: "cm", family: "v4", route: null, inferred: false, hops: [], error: "timeout" },
+    ],
+  }
+  await show("nodes")
+  await page.locator('tbody tr[data-id="10"]').waitFor()
+  const rowPills = async (id) => {
+    const spans = page.locator(`tbody tr[data-id="${id}"] button[aria-label="查看完整回程线路与跳点"] > span`)
+    return {
+      texts: await spans.allTextContents(),
+      titles: await spans.evaluateAll((els) => els.map((el) => el.getAttribute("title"))),
+    }
+  }
+  const premium = await rowPills(10)
+  assert.deepEqual(premium.texts, ["电 CN2 GIA", "联 9929", "移 CMIN2"])
+  assert.deepEqual(premium.titles, [
+    "电信 V4 回程：CN2 GIA（依据骨干特征推断）",
+    "联通 V4 回程：9929",
+    "移动 V4 回程：CMIN2（依据骨干特征推断）",
+  ])
+  const tencent = await rowPills(11)
+  assert.deepEqual(tencent.texts, ["电 —", "联 4837", "移 CMI"])
+  assert.deepEqual(tencent.titles, [
+    "电信 V4 回程：已到达目标，未识别骨干线路",
+    "联通 V4 回程：4837（依据骨干特征推断）",
+    "移动 V4 回程：CMI（依据骨干特征推断）",
+  ])
+  const aliyun = await rowPills(12)
+  assert.deepEqual(aliyun.texts, ["电 —", "联 4837", "移 CMI"])
+  assert.deepEqual(aliyun.titles, [
+    "电信 V4 暂无回程结果",
+    "联通 V4 回程：4837（依据骨干特征推断）",
+    "移动 V4 回程：CMI（依据骨干特征推断）",
+  ])
+  const v6only = await rowPills(13)
+  assert.deepEqual(v6only.texts, ["电 163", "联 —", "移 —"])
+  assert.deepEqual(v6only.titles, [
+    "电信 V6 回程：163（依据骨干特征推断）",
+    "联通 V6 暂无回程结果",
+    "移动 V6 回程：已到达目标，未识别骨干线路",
+  ])
+  assert.equal(await page.locator('tbody tr[data-id="14"] button[aria-label="查看完整回程线路与跳点"]').count(), 0)
+  const tableText = await page.locator("tbody").innerText()
+  assert.ok(!tableText.includes("*"), `unexpected asterisk in nodes table: ${tableText}`)
+  assert.ok(!tableText.toLowerCase().includes("unknown"), `unexpected unknown in nodes table: ${tableText}`)
+
+  // Clicking a node's route pills opens NodeRouteDialog with unified badge/tooltip rendering.
+  await page.locator('tbody tr[data-id="12"] button[aria-label="查看完整回程线路与跳点"]').click()
+  const dialog = page.getByRole("dialog")
+  await dialog.getByText("CN2 GIA", { exact: true }).waitFor()
+  const dialogText = await dialog.innerText()
+  assert.ok(!dialogText.includes("*"), `unexpected asterisk in route dialog: ${dialogText}`)
+  assert.ok(!dialogText.toLowerCase().includes("unknown"), `unexpected unknown in route dialog: ${dialogText}`)
+  assert.equal(
+    await dialog.locator('[title="电信 V4 回程：CN2 GIA（依据骨干特征推断）"]').textContent(),
+    "CN2 GIA",
+  )
+  assert.equal(
+    await dialog.locator('[title="联通 V4 回程：已到达目标，未识别骨干线路"]').textContent(),
+    "—",
+  )
+  await dialog.getByText("已到达目标，未识别骨干线路", { exact: true }).waitFor()
+  assert.equal(
+    await dialog.locator('[title="移动 V4 回程检测失败：timeout"]').textContent(),
+    "—",
+  )
+  await dialog.getByText("错误：timeout", { exact: true }).waitFor()
+  assert.equal(
+    await dialog.locator('[title="电信 V6 暂无回程结果"]').textContent(),
+    "—",
+  )
   assert.deepEqual(errors, [])
 })

@@ -7,7 +7,7 @@ const entry = `
 import { createRoot } from "react-dom/client"
 import { TooltipProvider } from "./components/ui/tooltip"
 import { NodeRouteDialog } from "./pages/NodeRouteDialog"
-import { NodeForm, TagsDialog } from "./pages/NodeDialogs"
+import { BandwidthDialog, NodeForm, TagsDialog } from "./pages/NodeDialogs"
 import { Nodes } from "./pages/Nodes"
 import { SettingsTab } from "./pages/Settings"
 import { Update } from "./pages/Update"
@@ -15,13 +15,15 @@ import { Toaster } from "sonner"
 import "./index.css"
 const root = createRoot(document.getElementById("root"))
 const node = { id: 1, name: "测试节点", public: true, online: true, last_seen_ago: 0, route: null, tags: ["已有"],
-  traffic_reset_day: 1, traffic_base: 1000, traffic_limit: 0, month_used: 0, billing_cycle: "1m",
+  bandwidth: "", traffic_reset_day: 1, traffic_base: 1000, traffic_limit: 0, month_used: 0, billing_cycle: "1m",
   price: 0, currency: "USD", expires_at: null, expires_in: null, group: "", country: "CN", addresses: [] }
+const nodeWithBw = { ...node, id: 2, name: "带宽节点", bandwidth: "500Mbps" }
 const routeNodes = [
   {
     ...node,
     id: 10,
     name: "Premium_CN2",
+    bandwidth: "500Mbps",
     route: {
       tested_at: 1765359000,
       region: "福建",
@@ -39,6 +41,7 @@ const routeNodes = [
     ...node,
     id: 11,
     name: "TencentCloud_Edu",
+    bandwidth: "1Gbps",
     route: {
       tested_at: 1765359000,
       region: "福建",
@@ -96,6 +99,8 @@ const routeNodes = [
 const props = { node, nodes: [node], onClose: () => root.render(null), onRetested() {}, onSaved() {} }
 const versions = { hub: "1.7.0", hub_latest: "1.7.1", agent_latest: "1.4.1", notice: true }
 const pages = { route: NodeRouteDialog, edit: NodeForm, tags: TagsDialog, settings: SettingsTab,
+  editBw: () => <NodeForm {...props} node={nodeWithBw} nodes={[node, nodeWithBw]} />,
+  bandwidth: () => <BandwidthDialog {...props} nodes={[node, nodeWithBw]} />,
   nodes: () => <Nodes nodes={routeNodes} refresh={() => {}} site="https://hub.example.com" refusal="" />,
   legacy: () => <Update versions={versions} nodes={[{ ...node, agent_version: "1.4.0" }]} site="https://hub.example.com" refusal="" /> }
 window.show = name => {
@@ -184,7 +189,39 @@ test("首测超时、重开、标签草稿和回程目标提交", async (t) => {
   await draft.fill("福建")
   await button("保存").click()
   await page.getByRole("dialog").waitFor({ state: "hidden" })
-  assert.deepEqual(writes.pop().tags, ["已有", "福建"])
+  const tagWrite = writes.pop()
+  assert.deepEqual(tagWrite.tags, ["已有", "福建"])
+  assert.equal("bandwidth" in tagWrite, false)
+
+  // Single-node bandwidth edit: pre-filled, trimmed on save, and cleared to "".
+  await show("edit")
+  const bwInput = page.getByPlaceholder("如 500Mbps、1Gbps")
+  assert.equal(await bwInput.inputValue(), "")
+  await bwInput.fill(" 500Mbps ")
+  await button("保存").click()
+  await page.getByRole("dialog").waitFor({ state: "hidden" })
+  assert.equal(writes.pop().bandwidth, "500Mbps")
+
+  await show("editBw")
+  assert.equal(await bwInput.inputValue(), "500Mbps")
+  await bwInput.fill("   ")
+  await button("保存").click()
+  await page.getByRole("dialog").waitFor({ state: "hidden" })
+  assert.equal(writes.pop().bandwidth, "")
+
+  // Batch bandwidth dialog: set and clear.
+  await show("bandwidth")
+  await page.getByText("测试节点", { exact: true }).click()
+  await bwInput.fill(" 200Mbps ")
+  await page.getByRole("button", { name: /设为「200Mbps」/ }).click()
+  await page.getByRole("dialog").waitFor({ state: "hidden" })
+  assert.deepEqual(writes.pop(), { ids: [1], patch: { bandwidth: "200Mbps" } })
+
+  await show("bandwidth")
+  await page.getByText("带宽节点", { exact: true }).click()
+  await page.getByRole("button", { name: /清空带宽/ }).click()
+  await page.getByRole("dialog").waitFor({ state: "hidden" })
+  assert.deepEqual(writes.pop(), { ids: [2], patch: { bandwidth: "" } })
   await show("settings")
   await button("保存回程设置").click()
   await button("保存回程设置").waitFor()
@@ -258,6 +295,11 @@ test("首测超时、重开、标签草稿和回程目标提交", async (t) => {
   }
   await show("nodes")
   await page.locator('tbody tr[data-id="10"]').waitFor()
+  const headers = await page.locator("thead th").allTextContents()
+  assert.ok(headers.includes("带宽"), `expected 带宽 column in headers: ${headers}`)
+  assert.equal(await page.locator('tbody tr[data-id="10"] td').nth(4).textContent(), "500Mbps")
+  assert.equal(await page.locator('tbody tr[data-id="11"] td').nth(4).textContent(), "1Gbps")
+  assert.equal(await page.locator('tbody tr[data-id="12"] td').nth(4).textContent(), "—")
   const rowPills = async (id) => {
     const spans = page.locator(`tbody tr[data-id="${id}"] button[aria-label="查看完整回程线路与跳点"] > span`)
     return {

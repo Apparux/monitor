@@ -2,6 +2,7 @@
 import assert from "node:assert/strict"
 import {
   badIfaceName,
+  bandwidthsOf,
   behind,
   byName,
   changes,
@@ -26,6 +27,8 @@ import {
   isUnknownRoute,
   keepOrder,
   loopbackOrigin,
+  MAX_NODE_BANDWIDTH_CHARS,
+  normalizeBandwidth,
   normalizeNodeRouteDetail,
   normalizeTags,
   outdatedAgents,
@@ -38,6 +41,7 @@ import {
   tagsOf,
   trafficCorrection,
   upload,
+  validateBandwidth,
   validateTags,
 } from "./api.ts"
 import { addMonths, bytes, clockSeconds, clockTime, hubZoneName, utcOffset, zoneOffset } from "./format.ts"
@@ -267,6 +271,22 @@ assert.equal(validateTags(["线路机", "CN2 GIA"]), null)
 assert.ok(validateTags(Array.from({ length: 9 }, (_, i) => `t${i}`))?.includes("8"))
 assert.ok(validateTags(["一二三四五六七八九十一二三四五六七"])?.includes("16"))
 assert.deepEqual(tagsOf([{ tags: ["线路机", "双栈"] }, { tags: ["双栈", "大盘鸡"] }, {}]), ["线路机", "双栈", "大盘鸡"])
+
+// Node bandwidth: trim, enforce <=32 Unicode chars, reject control chars, collect unique labels.
+assert.equal(normalizeBandwidth(" 500Mbps "), "500Mbps")
+assert.equal(normalizeBandwidth("   "), "")
+assert.equal(validateBandwidth(""), null)
+assert.equal(validateBandwidth("   "), null)
+assert.equal(validateBandwidth(" 30M/100M "), null)
+assert.equal(validateBandwidth("带".repeat(MAX_NODE_BANDWIDTH_CHARS)), null)
+assert.ok(validateBandwidth("带".repeat(MAX_NODE_BANDWIDTH_CHARS + 1))?.includes("32"))
+assert.ok(validateBandwidth("500\nMbps")?.includes("控制字符"))
+assert.ok(validateBandwidth("500\u0000Mbps")?.includes("控制字符"))
+assert.ok(validateBandwidth("500\u0085Mbps")?.includes("控制字符"))
+assert.deepEqual(
+  bandwidthsOf([{ bandwidth: " 500Mbps " }, { bandwidth: "" }, { bandwidth: "1Gbps" }, { bandwidth: "500Mbps" }, {}]),
+  ["500Mbps", "1Gbps"],
+)
 
 // Route detail parser accepts both flat `results` array and nested `v4`/`v6` map shapes.
 {

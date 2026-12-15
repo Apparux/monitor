@@ -14,15 +14,21 @@ import { nameText, NodePicker } from "@/components/pickers"
 import { SuggestInput, ZoneInput } from "@/components/suggest"
 import {
   api,
+  bandwidthsOf,
   changes,
   gbOf,
+  MAX_NODE_BANDWIDTH_CHARS,
   MAX_NODE_TAG_CHARS,
   MAX_NODE_TAGS,
+  normalizeBandwidth,
   normalizeTags,
   tagsOf,
   trafficCorrection,
+  validateBandwidth,
   validateTags,
   type Node,
+  type NodeBatchPatch,
+  type NodePatch,
 } from "@/lib/api"
 import { addMonths, clockSeconds, clockTime, cycleMonths, utcOffset } from "@/lib/format"
 import { unresolvedOf, useSettings, zonesOf } from "@/lib/settings"
@@ -88,7 +94,8 @@ export function GroupDialog({ nodes, onClose, onSaved }: { nodes: Node[]; onClos
   async function save() {
     setSaving(true)
     try {
-      await api("/nodes/batch", { method: "PUT", body: JSON.stringify({ ids, patch: { group } }) })
+      const patch: NodeBatchPatch = { group }
+      await api("/nodes/batch", { method: "PUT", body: JSON.stringify({ ids, patch }) })
       toast.success(group ? `已把 ${ids.length} 台设为「${group}」` : `已把 ${ids.length} 台移出分组`)
       onClose()
       // The first that moved: one already in the group stays where it was.
@@ -265,9 +272,10 @@ export function TagsDialog({
     if (err) return toast.error(err)
     setSaving(true)
     try {
+      const patch: NodeBatchPatch = { tags: cleaned }
       await api("/nodes/batch", {
         method: "PUT",
-        body: JSON.stringify({ ids, patch: { tags: cleaned } }),
+        body: JSON.stringify({ ids, patch }),
       })
       toast.success(
         cleaned.length
@@ -308,6 +316,106 @@ export function TagsDialog({
               <span className="truncate">
                 {draft.trim() || tags.length ? `应用 ${tagsWithDraft(tags, draft).length} 个标签` : "清空标签"}
               </span>
+              {ids.length > 0 && <span className="tnum shrink-0">（{ids.length} 台）</span>}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+export function BandwidthDialog({
+  nodes,
+  onClose,
+  onSaved,
+}: {
+  nodes: Node[]
+  onClose: () => void
+  onSaved: () => void
+}) {
+  const [value, setValue] = useState("")
+  const [chosen, setChosen] = useState<Set<number>>(new Set())
+  const [saving, setSaving] = useState(false)
+  const bandwidth = normalizeBandwidth(value)
+  const ids = nodes.filter((n) => chosen.has(n.id)).map((n) => n.id)
+  const suggestions = bandwidthsOf(nodes)
+  const pick = (list: Node[], on: boolean) =>
+    setChosen((old) => {
+      const next = new Set(old)
+      for (const n of list) {
+        if (on) next.add(n.id)
+        else next.delete(n.id)
+      }
+      return next
+    })
+
+  async function save() {
+    const err = validateBandwidth(value)
+    if (err) return toast.error(err)
+    setSaving(true)
+    try {
+      const patch: NodeBatchPatch = { bandwidth }
+      await api("/nodes/batch", {
+        method: "PUT",
+        body: JSON.stringify({ ids, patch }),
+      })
+      toast.success(
+        bandwidth
+          ? `已把 ${ids.length} 台节点带宽设为「${bandwidth}」`
+          : `已清空 ${ids.length} 台节点的带宽`,
+      )
+      onClose()
+      onSaved()
+    } catch (e) {
+      toast.error((e as Error).message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent onOpenAutoFocus={(e) => e.preventDefault()} className="sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>批量设置带宽</DialogTitle>
+          <DialogDescription className="leading-relaxed">
+            勾选节点，统一设置端口带宽；留空则清空所选节点的带宽。
+          </DialogDescription>
+        </DialogHeader>
+        <form noValidate className="contents" onSubmit={(e) => { e.preventDefault(); void save() }}>
+          <div className="space-y-4">
+            <Field label="带宽" hint={`公开页可见，最多 ${MAX_NODE_BANDWIDTH_CHARS} 个字符；留空为清空`}>
+              <div className="space-y-2">
+                <Input
+                  maxLength={MAX_NODE_BANDWIDTH_CHARS}
+                  value={value}
+                  onChange={(e) => setValue(e.target.value)}
+                  placeholder="如 500Mbps、1Gbps"
+                />
+                {suggestions.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                    <span>常用：</span>
+                    {suggestions.slice(0, 10).map((item) => (
+                      <button
+                        key={item}
+                        type="button"
+                        onClick={() => setValue(item)}
+                        className="rounded-md border bg-muted/40 px-2 py-0.5 text-xs text-foreground/80 transition-colors hover:bg-muted hover:text-foreground"
+                      >
+                        {item}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </Field>
+            <NodePicker nodes={nodes} chosen={chosen} onPick={pick} />
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={onClose}>取消</Button>
+            <Button type="submit" disabled={saving || !ids.length} className="max-w-full gap-0">
+              <span className="truncate">{bandwidth ? `设为「${bandwidth}」` : "清空带宽"}</span>
               {ids.length > 0 && <span className="tnum shrink-0">（{ids.length} 台）</span>}
             </Button>
           </DialogFooter>
@@ -469,6 +577,10 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
 
   async function save() {
     if (!form.name.trim()) return refuse("basic", "请填写节点名称")
+    const initialBandwidth = normalizeBandwidth(node.bandwidth ?? "")
+    const nextBandwidth = normalizeBandwidth(form.bandwidth ?? "")
+    const bandwidthErr = validateBandwidth(nextBandwidth)
+    if (bandwidthErr) return refuse("basic", bandwidthErr)
     const cleanedTags = tagsWithDraft(tags, draft)
     if (draft.trim() && !cleanedTags.length) return refuse("basic", "请输入有效标签")
     const tagsErr = validateTags(cleanedTags)
@@ -478,7 +590,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
     // The hub refuses a length out of range and stores a named one by name, so
     // an unchanged length is compared in months, not in spelling.
     const cycle = unit === "once" ? "once" : `${length}m`
-    const patch = changes(node, {
+    const patch: NodePatch = changes(node, {
       name: form.name.trim(),
       public: form.public,
       remark: form.remark,
@@ -499,6 +611,9 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
       ipv6_pin: (form.ipv6_pin ?? "").trim(),
       country_pin: (form.country_pin ?? "").trim().toUpperCase(),
     })
+    if (nextBandwidth !== initialBandwidth) {
+      patch.bandwidth = nextBandwidth
+    }
     if (JSON.stringify(cleanedTags) !== JSON.stringify(initialTags)) {
       patch.tags = cleanedTags
     }
@@ -581,6 +696,14 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
                     <Input value={form.remark ?? ""} onChange={(e) => set("remark", e.target.value)} placeholder="仅管理员可见" />
                   </Field>
                 </div>
+                <Field label="带宽" hint="公开页可见，留空不显示">
+                  <Input
+                    maxLength={MAX_NODE_BANDWIDTH_CHARS}
+                    value={form.bandwidth ?? ""}
+                    onChange={(e) => set("bandwidth", e.target.value)}
+                    placeholder="如 500Mbps、1Gbps"
+                  />
+                </Field>
                 <Field
                   label={`标签（${tags.length} / ${MAX_NODE_TAGS}）`}
                   hint={`公开页可见，每个最多 ${MAX_NODE_TAG_CHARS} 字，最多 ${MAX_NODE_TAGS} 个`}

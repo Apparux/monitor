@@ -159,6 +159,9 @@ CREATE TABLE IF NOT EXISTS node (
   -- Set in the panel and shown on the status page, unlike `remark`. Empty is
   -- none.
   public_remark TEXT NOT NULL DEFAULT '',
+  -- Port bandwidth label set in the panel and shown on the status page (e.g.
+  -- "500Mbps", "1Gbps"). Empty is unset.
+  bandwidth TEXT NOT NULL DEFAULT '',
   -- Set in the panel, each replacing the address shown for its family. Empty
   -- means automatic. Panel only, like the reported addresses.
   ipv4_pin TEXT NOT NULL DEFAULT '', ipv6_pin TEXT NOT NULL DEFAULT '',
@@ -284,7 +287,7 @@ CREATE TABLE IF NOT EXISTS session (
 /// cannot: `open` runs `SCHEMA` before migrating, and on an older file the
 /// column is not there yet. `an_upgraded_release_matches_a_fresh_database`
 /// holds every migration to these rules, starting from v1.0.0's schema.
-const SCHEMA_VERSION: i64 = 18;
+const SCHEMA_VERSION: i64 = 19;
 
 const ROUTE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS node_route (
     node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
@@ -558,6 +561,9 @@ fn migrate(conn: &Connection, from: i64) -> Result<()> {
     if from < 18 {
         add_column(&tx, "ping_task", "measurement_id INTEGER")?;
     }
+    if from < 19 {
+        add_column(&tx, "node", "bandwidth TEXT NOT NULL DEFAULT ''")?;
+    }
     let invalid_measurements: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM ping_task GROUP BY COALESCE(measurement_id,id)
          HAVING COUNT(*) > 1 OR typeof(COALESCE(measurement_id,id)) <> 'integer'
@@ -624,6 +630,10 @@ pub struct Node {
     /// see. Empty is none.
     #[serde(default)]
     pub public_remark: String,
+    /// Port bandwidth label shown on the status page (e.g. "500Mbps", "1Gbps").
+    /// Empty is unset.
+    #[serde(default)]
+    pub bandwidth: String,
     /// Monthly allowance in bytes; 0 means unmetered.
     #[serde(default)]
     pub traffic_limit: i64,
@@ -733,6 +743,7 @@ pub struct NodePatch {
     pub expires_at: Option<Option<String>>,
     pub remark: Option<String>,
     pub public_remark: Option<String>,
+    pub bandwidth: Option<String>,
     pub traffic_limit: Option<i64>,
     pub traffic_base: Option<u32>,
     pub traffic_mode: Option<String>,
@@ -1648,9 +1659,10 @@ impl Db {
             // placed first.
             "INSERT INTO node (id, name, token, sort, public, price, currency, billing_cycle,
                                expires_at, remark, traffic_limit, traffic_mode, traffic_reset_day, created_at,
-                               group_name, traffic_reset_time, billing_timezone, traffic_base, tags)
+                               group_name, traffic_reset_time, billing_timezone, traffic_base, tags,
+                               bandwidth)
              VALUES (?14,?1,?2,(SELECT COALESCE(MIN(sort),1)-1 FROM node),?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,
-                     ?15,?16,?17,?18)",
+                     ?15,?16,?17,?18,?19)",
             params![
                 n.name,
                 token,
@@ -1669,7 +1681,8 @@ impl Db {
                 n.traffic_reset_time,
                 n.billing_timezone,
                 n.traffic_base,
-                serde_json::to_string(&n.tags)?
+                serde_json::to_string(&n.tags)?,
+                n.bandwidth
             ],
         )?;
         // Created in a group, it joins that group's rows as a node moved into it
@@ -1753,7 +1766,8 @@ impl Db {
                                  public_remark=COALESCE(?18,public_remark),
                                  traffic_reset_time=COALESCE(?19,traffic_reset_time),
                                  billing_timezone=COALESCE(?20,billing_timezone),
-                                 traffic_base=COALESCE(?21,traffic_base), tags=COALESCE(?22,tags)
+                                 traffic_base=COALESCE(?21,traffic_base), tags=COALESCE(?22,tags),
+                                 bandwidth=COALESCE(?23,bandwidth)
                  WHERE id=?1",
             )?;
             for id in ids {
@@ -1779,7 +1793,8 @@ impl Db {
                     n.traffic_reset_time,
                     n.billing_timezone,
                     n.traffic_base,
-                    tags
+                    tags,
+                    n.bandwidth
                 ])?;
                 // Dropping the transaction uncommitted rolls back the nodes
                 // already updated.
@@ -3518,7 +3533,8 @@ fn put_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
 const NODE_COLUMNS: &str = "id, name, public, sort, price, currency, billing_cycle, expires_at, remark, \
      public_remark, traffic_limit, traffic_base, traffic_mode, traffic_reset_day, traffic_reset_time, billing_timezone, hostname, os, kernel, arch, virt, cpu_name, \
      cpu_cores, mem_total, swap_total, disk_total, agent_version, ip, ip_other, ipv4, ipv6, country, country_pin, \
-     group_name, ipv4_pin, ipv6_pin, last_seen, notify, down_since, token, tags, route_requested_at";
+     group_name, ipv4_pin, ipv6_pin, last_seen, notify, down_since, token, tags, route_requested_at, \
+     bandwidth";
 
 fn row_to_node(r: &rusqlite::Row<'_>) -> Node {
     // A struct expression evaluates its fields in the order written, which is
@@ -3571,6 +3587,7 @@ fn row_to_node(r: &rusqlite::Row<'_>) -> Node {
         token: s(),
         tags: serde_json::from_str(&s()).unwrap_or_default(),
         route_requested_at: n(),
+        bandwidth: s(),
     };
     debug_assert_eq!(next.get(), r.as_ref().column_count(), "row_to_node reads every column of NODE_COLUMNS");
     node
@@ -3716,6 +3733,7 @@ mod tests {
             (&n.ipv4_pin, "ipv4_pin"),
             (&n.ipv6_pin, "ipv6_pin"),
             (&n.token, "token"),
+            (&n.bandwidth, "bandwidth"),
         ];
         let mut checked: Vec<&str> = text.iter().map(|t| t.1).collect();
         for (got, want) in text {
@@ -5673,6 +5691,7 @@ mod tests {
         let fresh = Db::open(":memory:").unwrap();
         let node = db.node(1).unwrap().unwrap();
         assert!(node.tags.is_empty());
+        assert!(node.bandwidth.is_empty());
         assert_eq!(node.route_requested_at, 0);
         let task = db.ping_tasks().unwrap().remove(0);
         assert!(task.carrier.is_none() && task.family.is_none());
@@ -5701,6 +5720,62 @@ mod tests {
         assert_eq!(dump(&db.conn()), upgraded, "a second run changes nothing");
         let version: i64 = db.conn().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn bandwidth_migrates_existing_databases_and_round_trips_backups() {
+        let scratch = Scratch::new();
+        {
+            let old = Connection::open(&scratch.0).unwrap();
+            old.execute_batch(include_str!("testdata/schema-v1.6.0.sql")).unwrap();
+            old.execute_batch(include_str!("testdata/upgrade-v1.7.1.sql")).unwrap();
+            let sql = "INSERT INTO node(id,name,token,remark,created_at) VALUES(1,'old','t','keep',1);";
+            old.execute_batch(sql).unwrap();
+        }
+        let db = Db::open(&scratch.0).unwrap();
+        let kept = db.node(1).unwrap().unwrap();
+        assert_eq!((kept.name.as_str(), kept.remark.as_str()), ("old", "keep"));
+        assert_eq!(kept.bandwidth, "");
+
+        let set_bw = NodePatch { bandwidth: Some("500Mbps".into()), ..Default::default() };
+        assert!(db.update_node(1, &set_bw).unwrap());
+        let set_price = NodePatch { price: Some(12.5), ..Default::default() };
+        assert!(db.update_node(1, &set_price).unwrap());
+        assert_eq!(db.node(1).unwrap().unwrap().bandwidth, "500Mbps");
+
+        // Re-running migration on a database that already has `bandwidth` keeps stored values intact.
+        db.conn().execute_batch("PRAGMA user_version = 18").unwrap();
+        drop(db);
+        let db = Db::open(&scratch.0).unwrap();
+        assert_eq!(db.node(1).unwrap().unwrap().bandwidth, "500Mbps");
+
+        let copy = format!("{}.copy", scratch.0);
+        db.backup_into(&copy).unwrap();
+        let clear_bw = NodePatch { bandwidth: Some(String::new()), ..Default::default() };
+        assert!(db.update_node(1, &clear_bw).unwrap());
+        assert_eq!(db.node(1).unwrap().unwrap().bandwidth, "");
+
+        db.check_backup(&copy).unwrap();
+        db.restore_from(&copy).unwrap();
+        assert_eq!(db.node(1).unwrap().unwrap().bandwidth, "500Mbps");
+
+        // Restoring an older backup lacking `bandwidth` migrates it before replacing the live file.
+        let legacy = Scratch::new();
+        {
+            let old = Connection::open(&legacy.0).unwrap();
+            old.execute_batch(include_str!("testdata/schema-v1.6.0.sql")).unwrap();
+            old.execute_batch(include_str!("testdata/upgrade-v1.7.1.sql")).unwrap();
+            let sql = "INSERT INTO node(id,name,token,remark,created_at) VALUES(2,'v16','tok2','note',1);";
+            old.execute_batch(sql).unwrap();
+        }
+        db.check_backup(&legacy.0).unwrap();
+        db.restore_from(&legacy.0).unwrap();
+        let restored = db.node(2).unwrap().unwrap();
+        assert_eq!((restored.name.as_str(), restored.remark.as_str()), ("v16", "note"));
+        assert_eq!(restored.bandwidth, "");
+        let next_bw = NodePatch { bandwidth: Some("1Gbps".into()), ..Default::default() };
+        assert!(db.update_node(2, &next_bw).unwrap());
+        assert_eq!(db.node(2).unwrap().unwrap().bandwidth, "1Gbps");
     }
 
     /// The trigger fails the UPDATE in `migrate_to_5` after `migrate_to_4` has

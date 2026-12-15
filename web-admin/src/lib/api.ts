@@ -59,6 +59,7 @@ export type RouteTargetsConfig = {
 export const DEFAULT_ROUTE_REGION = "福建"
 export const MAX_NODE_TAGS = 8
 export const MAX_NODE_TAG_CHARS = 16
+export const MAX_NODE_BANDWIDTH_CHARS = 32
 export const ROUTE_CARRIERS: readonly RouteCarrier[] = ["ct", "cu", "cm"] as const
 export const ROUTE_FAMILIES: readonly RouteFamily[] = ["v4", "v6"] as const
 export const CARRIER_LABELS: Record<RouteCarrier, string> = { ct: "电信", cu: "联通", cm: "移动" }
@@ -154,6 +155,8 @@ export type Node = {
   remark?: string
   /** Set by hand and public. Absent from a hub predating it. */
   public_remark?: string
+  /** Set by hand and public (e.g. "500Mbps", "1Gbps"); empty is unset. Absent from a hub predating it. */
+  bandwidth?: string
   /** Panel only. Whether going offline and returning are announced. */
   notify?: boolean
   /** Custom node tags (<=16 chars each, up to 8). */
@@ -164,6 +167,33 @@ export type Node = {
   /** Public summary of traceroute probe results. */
   route?: NodeRouteSummary | null
 }
+
+export type NodePatch = Partial<Pick<
+  Node,
+  | "name"
+  | "public"
+  | "price"
+  | "currency"
+  | "billing_cycle"
+  | "expires_at"
+  | "remark"
+  | "public_remark"
+  | "bandwidth"
+  | "traffic_limit"
+  | "traffic_base"
+  | "traffic_mode"
+  | "traffic_reset_day"
+  | "traffic_reset_time"
+  | "billing_timezone"
+  | "notify"
+  | "country_pin"
+  | "ipv4_pin"
+  | "ipv6_pin"
+  | "group"
+  | "tags"
+>>
+
+export type NodeBatchPatch = Pick<NodePatch, "group" | "notify" | "tags" | "bandwidth">
 
 export type PingTask = {
   id: number
@@ -203,6 +233,25 @@ export function validateTags(tags: readonly string[]): string | null {
 /** Every tag currently in use across nodes, in first-seen order. */
 export function tagsOf(nodes: Pick<Node, "tags">[]): string[] {
   return normalizeTags(nodes.flatMap((n) => n.tags ?? []))
+}
+
+/** Trim optional port bandwidth label; empty string clears. */
+export function normalizeBandwidth(raw: string): string {
+  return raw.trim()
+}
+
+/** Contract validation: trimmed bandwidth <= 32 Unicode chars and no control chars. */
+export function validateBandwidth(raw: string): string | null {
+  const value = normalizeBandwidth(raw)
+  if ([...value].length > MAX_NODE_BANDWIDTH_CHARS || /\p{Cc}/u.test(value)) {
+    return `带宽最多 ${MAX_NODE_BANDWIDTH_CHARS} 个字符，不能含控制字符`
+  }
+  return null
+}
+
+/** Every bandwidth label currently in use across nodes, in first-seen order. */
+export function bandwidthsOf(nodes: Pick<Node, "bandwidth">[]): string[] {
+  return [...new Set(nodes.map((n) => normalizeBandwidth(n.bandwidth ?? "")).filter(Boolean))]
 }
 
 export function isRouteCarrier(v: unknown): v is RouteCarrier {

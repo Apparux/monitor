@@ -219,6 +219,7 @@ struct NodeView<'a> {
     addresses: Option<Vec<Address<'a>>>,
     agent_version: &'a str,
     arch: &'a str,
+    bandwidth: &'a str,
     billing_cycle: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     billing_timezone: Option<&'a str>,
@@ -400,6 +401,7 @@ fn node_view<'a>(
         }),
         agent_version: &node.agent_version,
         arch: &node.arch,
+        bandwidth: &node.bandwidth,
         billing_cycle: &node.billing_cycle,
         billing_timezone: private(&node.billing_timezone),
         // A country rather than an address: it indicates which region a node sits
@@ -1086,6 +1088,19 @@ fn name_error(name: &mut String) -> Option<&'static str> {
 /// a node's public view is about 1 KB; a hundred CJK characters add 300 bytes.
 const MAX_PUBLIC_REMARK: usize = 100;
 
+/// Port bandwidth label shown on the status page (e.g. "500Mbps", "1Gbps").
+const MAX_BANDWIDTH: usize = 32;
+
+/// Trims a bandwidth label, or refuses it. Refused rather than truncated, as a
+/// group name is.
+fn bandwidth_error(bandwidth: &mut String) -> Option<&'static str> {
+    *bandwidth = bandwidth.trim().to_owned();
+    if bandwidth.chars().count() > MAX_BANDWIDTH || bandwidth.chars().any(char::is_control) {
+        return Some("带宽最多 32 个字符，不能含控制字符");
+    }
+    None
+}
+
 /// Normalizes the currency and billing cycle, or names the one that cannot be
 /// stored. The currency is held to the ISO 4217 form of three letters, the only
 /// one `Intl.NumberFormat` accepts. Hubs before 1.3.1 stored it unchecked, so a
@@ -1121,6 +1136,9 @@ fn patch_error(node: &mut NodePatch) -> Option<&'static str> {
         if let Some(message) = group_error(group) {
             return Some(message);
         }
+    }
+    if let Some(message) = node.bandwidth.as_mut().and_then(bandwidth_error) {
+        return Some(message);
     }
     // Refused rather than truncated, as a group name is.
     if let Some(text) = &mut node.public_remark {
@@ -1252,6 +1270,7 @@ pub async fn create_node(
         .or_else(|| node_limits(Some(node.traffic_reset_day), Some(node.price), Some(node.traffic_limit)))
         .or_else(|| base_error(Some(node.traffic_base)))
         .or_else(|| group_error(&mut node.group))
+        .or_else(|| bandwidth_error(&mut node.bandwidth))
         .or_else(|| billing_error(Some(&mut node.currency), Some(&mut node.billing_cycle)))
         .or_else(|| reset_error(Some(node.traffic_reset_time), Some(&mut node.billing_timezone)))
     {
@@ -1487,6 +1506,7 @@ pub struct BatchPatch {
     group: Option<String>,
     notify: Option<bool>,
     tags: Option<Vec<String>>,
+    bandwidth: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1503,15 +1523,20 @@ pub async fn update_nodes(
     body: Result<Json<NodeBatch>, JsonRejection>,
 ) -> Response {
     let Ok(Json(NodeBatch { mut ids, patch })) = body else {
-        return bad("批量修改只支持分组、通知和标签");
+        return bad("批量修改只支持分组、通知、标签和带宽");
     };
     ids.sort_unstable();
     ids.dedup();
     if ids.is_empty() {
         return bad("没有选中节点");
     }
-    let mut patch =
-        NodePatch { group: patch.group, notify: patch.notify, tags: patch.tags, ..Default::default() };
+    let mut patch = NodePatch {
+        group: patch.group,
+        notify: patch.notify,
+        tags: patch.tags,
+        bandwidth: patch.bandwidth,
+        ..Default::default()
+    };
     if let Some(message) = patch_error(&mut patch) {
         return bad(message);
     }
@@ -4624,6 +4649,73 @@ mod tests {
         assert_eq!(put("港".repeat(MAX_PUBLIC_REMARK)).await.status(), StatusCode::OK);
     }
 
+    #[tokio::test]
+    async fn bandwidth_validates_updates_batches_and_reaches_node_views() {
+        let app = std::sync::Arc::new(app());
+        let (a, b) = (node(&app, "a", true), node(&app, "b", true));
+        let put = |id: i64, body: Value| {
+            let patch: NodePatch = serde_json::from_value(body).unwrap();
+            update_node(Admin, State(app.clone()), Path(id), Ok(Json(patch)))
+        };
+        let batch = |ids: Vec<i64>, body: Value| {
+            let patch: BatchPatch = serde_json::from_value(body).unwrap();
+            update_nodes(Admin, State(app.clone()), Ok(Json(NodeBatch { ids, patch })))
+        };
+        let bw = |id: i64| app.db.node(id).unwrap().unwrap().bandwidth;
+
+        // Sets & trims on single-node update, and reaches both GET /api/nodes and /api/ws snapshots.
+        assert_eq!(put(a, json!({"bandwidth": " 500Mbps "})).await.status(), StatusCode::OK);
+        assert_eq!(bw(a), "500Mbps");
+
+        let res = nodes(State(app.clone()), HeaderMap::new()).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let http: Value = serde_json::from_slice(&bytes).unwrap();
+        let nodes_list = http["nodes"].as_array().unwrap();
+        let bw_in = |id: i64| nodes_list.iter().find(|n| n["id"] == id).unwrap()["bandwidth"].as_str();
+        assert_eq!(bw_in(a), Some("500Mbps"));
+        assert_eq!(bw_in(b), Some(""));
+        assert!(live_snapshot(&app, false).as_str().contains(r#""bandwidth":"500Mbps""#));
+        assert!(live_snapshot(&app, true).as_str().contains(r#""bandwidth":"500Mbps""#));
+
+        // Omitted keeps existing value; whitespace-only and empty string clear it.
+        assert_eq!(put(a, json!({"price": 9.9})).await.status(), StatusCode::OK);
+        assert_eq!(bw(a), "500Mbps");
+        assert_eq!(put(a, json!({"bandwidth": "   "})).await.status(), StatusCode::OK);
+        assert_eq!(bw(a), "");
+        assert_eq!(put(a, json!({"bandwidth": "30M/100M"})).await.status(), StatusCode::OK);
+        assert_eq!(bw(a), "30M/100M");
+        assert_eq!(put(a, json!({"bandwidth": ""})).await.status(), StatusCode::OK);
+        assert_eq!(bw(a), "");
+
+        // 32 Unicode chars accepted; >32 chars or ASCII/Unicode control chars rejected with 400.
+        let max_bw = "带".repeat(MAX_BANDWIDTH);
+        assert_eq!(put(a, json!({"bandwidth": max_bw})).await.status(), StatusCode::OK);
+        assert_eq!(bw(a), "带".repeat(MAX_BANDWIDTH));
+        for bad in [
+            "带".repeat(MAX_BANDWIDTH + 1),
+            "500\nMbps".into(),
+            "500\u{0000}Mbps".into(),
+            "500\u{0085}Mbps".into(),
+        ] {
+            assert_eq!(put(a, json!({"bandwidth": bad})).await.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(bw(a), "带".repeat(MAX_BANDWIDTH));
+
+        // Batch update sets, trims, preserves on omit, clears, and rejects invalid values.
+        assert_eq!(batch(vec![a, b], json!({"bandwidth": " 200Mbps "})).await.status(), StatusCode::OK);
+        assert_eq!((bw(a), bw(b)), ("200Mbps".into(), "200Mbps".into()));
+        assert_eq!(batch(vec![a, b], json!({"notify": true})).await.status(), StatusCode::OK);
+        assert_eq!((bw(a), bw(b)), ("200Mbps".into(), "200Mbps".into()));
+        for bad in ["a".repeat(MAX_BANDWIDTH + 1), "1G\x7fbps".into()] {
+            let status = batch(vec![a, b], json!({"bandwidth": bad})).await.status();
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!((bw(a), bw(b)), ("200Mbps".into(), "200Mbps".into()));
+        assert_eq!(batch(vec![a, b], json!({"bandwidth": ""})).await.status(), StatusCode::OK);
+        assert_eq!((bw(a), bw(b)), (String::new(), String::new()));
+    }
+
     /// What the panel saves is what an anonymous visitor reads, under the same
     /// condition as the node list. Each theme keeps its own settings, and only
     /// an installed theme takes a write.
@@ -4816,6 +4908,8 @@ mod tests {
             json!({"name": "x", "billing_timezone": "../zoneinfo/UTC"}),
             json!({"name": "x", "traffic_base": 1023}),
             json!({"name": "x", "traffic_base": 0}),
+            json!({"name": "x", "bandwidth": "带".repeat(MAX_BANDWIDTH + 1)}),
+            json!({"name": "x", "bandwidth": "500\nMbps"}),
             json!({"name": "名".repeat(MAX_NAME + 1)}),
         ] {
             let created = create_node(
@@ -4999,6 +5093,7 @@ mod tests {
         let public = [
             "agent_version",
             "arch",
+            "bandwidth",
             "billing_cycle",
             "country",
             "cpu_cores",

@@ -1,5 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
-import { ArrowDownAZ, Copy, Download, Layers, Pencil, Plus, Route, Server, Tag, Trash2 } from "lucide-react"
+import { ArrowDownAZ, Copy, Download, Gauge, Layers, Pencil, Plus, Route, Server, Tag, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 
 import { Badge } from "@/components/ui/badge"
@@ -35,7 +35,7 @@ import { uninstallCommand } from "@/lib/commands"
 import { bytes, FOREVER, money, uptime } from "@/lib/format"
 import { useSettings } from "@/lib/settings"
 import { InstallDialog, RegisterDialog, useRegisterWindow } from "@/pages/Install"
-import { CreateNode, GroupDialog, NodeForm, TagsDialog } from "@/pages/NodeDialogs"
+import { BandwidthDialog, CreateNode, GroupDialog, NodeForm, TagsDialog } from "@/pages/NodeDialogs"
 import { NodeRouteDialog } from "@/pages/NodeRouteDialog"
 
 const SOURCES: Record<Source, string> = {
@@ -129,6 +129,7 @@ type RowProps = {
   used: string
   tone: string
   limit: string
+  bandwidth: string
   price: string
   expires: string
   rowClass: string
@@ -260,6 +261,9 @@ const NodeRow = memo(
             / {p.limit}
           </span>
         </TableCell>
+        <TableCell className="tnum max-w-36 truncate text-sm" title={p.bandwidth || undefined}>
+          {p.bandwidth || <span className="text-muted-foreground">—</span>}
+        </TableCell>
         <TableCell className="tnum text-sm">
           {p.price}
           <div className="text-xs text-muted-foreground xl:hidden">{p.expires}</div>
@@ -306,6 +310,7 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
   const [status, setStatus] = useState("all")
   const [grouping, setGrouping] = useState(false)
   const [tagging, setTagging] = useState(false)
+  const [bandwidths, setBandwidths] = useState(false)
   const [sorting, setSorting] = useState(false)
   // A row to bring into view once the list shows it: a new node, which lands
   // first while the list may be scrolled far down; or one that joined a group,
@@ -469,6 +474,9 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
         <Button variant="outline" disabled={!nodes.length} onClick={() => setTagging(true)}>
           <Tag /> 标签
         </Button>
+        <Button variant="outline" disabled={!nodes.length} onClick={() => setBandwidths(true)}>
+          <Gauge /> 带宽
+        </Button>
         {/* An open window is visible from the list itself, so nobody has to
             remember they left one open. */}
         <Button variant="outline" disabled={!!refusal} onClick={() => { reg.sync(); setRegistering(true) }}>
@@ -485,7 +493,7 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
             {/* Percentages, or the address column swallows every spare pixel
                 and pushes status across the table. */}
             <TableRow ref={head}>
-              <TableHead className="w-[26%]" style={col(0)}>
+              <TableHead className="w-[24%]" style={col(0)}>
                 {nodes.length > 1 ? (
                   <button
                     type="button"
@@ -503,14 +511,15 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
                   "名称"
                 )}
               </TableHead>
-              <TableHead className="w-[18%]" style={col(1)}>IP</TableHead>
-              <TableHead className="w-[12%]" style={col(2)}>状态</TableHead>
-              <TableHead className="w-[16%]" style={col(3)}>流量</TableHead>
-              {/* Below xl the expiry date moves under the price: seven
+              <TableHead className="w-[17%]" style={col(1)}>IP</TableHead>
+              <TableHead className="w-[10%]" style={col(2)}>状态</TableHead>
+              <TableHead className="w-[15%]" style={col(3)}>流量</TableHead>
+              <TableHead className="w-[10%]" style={col(4)}>带宽</TableHead>
+              {/* Below xl the expiry date moves under the price: eight
                   columns leave a 1024px window no room for names. */}
-              <TableHead className="w-[10%]" style={col(4)}>价格<span className="xl:hidden"> / 到期</span></TableHead>
-              <TableHead className="hidden w-[12%] xl:table-cell" style={col(5)}>到期</TableHead>
-              <TableHead className="text-right" style={col(6)}>操作</TableHead>
+              <TableHead className="w-[10%]" style={col(5)}>价格<span className="xl:hidden"> / 到期</span></TableHead>
+              <TableHead className="hidden w-[10%] xl:table-cell" style={col(6)}>到期</TableHead>
+              <TableHead className="text-right" style={col(7)}>操作</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -533,6 +542,7 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
                   used={bytes(n.month_used, undefined, n.traffic_base)}
                   tone={trafficTone(n, warnAt)}
                   limit={n.traffic_limit > 0 ? bytes(n.traffic_limit, undefined, n.traffic_base) : FOREVER}
+                  bandwidth={(n.bandwidth ?? "").trim()}
                   price={n.price > 0 ? money(n.price, n.currency) : "免费"}
                   expires={n.expires_at || FOREVER}
                   rowClass={row.className}
@@ -579,6 +589,7 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
       )}
       {grouping && <GroupDialog nodes={drag.order} onClose={() => setGrouping(false)} onSaved={followGroup} />}
       {tagging && <TagsDialog nodes={drag.order} onClose={() => setTagging(false)} onSaved={refresh} />}
+      {bandwidths && <BandwidthDialog nodes={drag.order} onClose={() => setBandwidths(false)} onSaved={refresh} />}
       {routeNodeId !== null && (() => {
         const activeRouteNode = nodes.find((n) => n.id === routeNodeId)
         return activeRouteNode ? (

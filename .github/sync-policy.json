@@ -1,0 +1,20 @@
+{
+  "repo_name": "Apparux/monitor",
+  "upstream_repo": "monitor-probe/monitor",
+  "version_scheme": "cargo",
+  "lockfiles": [
+    "Cargo.lock",
+    "web-admin/package-lock.json"
+  ],
+  "keep_ours_patterns": [],
+  "search_subdirs": [
+    "web-admin"
+  ],
+  "fork_context": [
+    "Cargo.toml MUST keep `repository = \"https://github.com/Apparux/monitor\"` and keep the fork version (never downgrade to upstream version).",
+    "src/main.rs MUST keep `pub const AGENT_REPO: &str = \"Apparux/agent\";`, `pub const HUB_REPO: &str = \"Apparux/monitor\";`, and the exact custom 32-byte `AGENT_SIGNING_KEY` array (`0x50, 0x65, 0x6a, 0xa3, ... 0x1e, 0x6e, 0x55`).",
+    "install-hub.sh MUST keep `REPO=\"Apparux/monitor\"` and fork download comments.",
+    "Preserve all fork features: tri-net route probing (`src/route.rs`, `src/db.rs`, `src/api.rs`, `src/agent_ws.rs`, `web-admin/src/pages/NodeRouteDialog.tsx`, `web-admin/scripts/route-browser.mjs`), optional node port bandwidth field, github_proxy fallbacks for release checks, and node tags/IPv4-IPv6 support.",
+    ".github/workflows/ci.yml MUST keep checking against `Apparux/agent` with `ROUTE_E2E=1` and `ROUTE_E2E=old-agent` as well as `web-admin` browser tests."
+  ]
+}

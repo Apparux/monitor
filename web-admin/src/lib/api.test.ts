@@ -12,6 +12,7 @@ import {
   configOverrides,
   configSections,
   configValues,
+  cpuNamePinsOf,
   currentIface,
   fits,
   formatRouteLabel,
@@ -28,7 +29,12 @@ import {
   keepOrder,
   loopbackOrigin,
   MAX_NODE_BANDWIDTH_CHARS,
+  MAX_NODE_CPU_NAME_CHARS,
+  MAX_NODE_MEM_TYPE_CHARS,
+  memTypesOf,
   normalizeBandwidth,
+  normalizeCpuNamePin,
+  normalizeMemType,
   normalizeNodeRouteDetail,
   normalizeTags,
   outdatedAgents,
@@ -42,6 +48,8 @@ import {
   trafficCorrection,
   upload,
   validateBandwidth,
+  validateCpuNamePin,
+  validateMemType,
   validateTags,
 } from "./api.ts"
 import { addMonths, bytes, clockSeconds, clockTime, hubZoneName, utcOffset, zoneOffset } from "./format.ts"
@@ -286,6 +294,29 @@ assert.ok(validateBandwidth("500\u0085Mbps")?.includes("控制字符"))
 assert.deepEqual(
   bandwidthsOf([{ bandwidth: " 500Mbps " }, { bandwidth: "" }, { bandwidth: "1Gbps" }, { bandwidth: "500Mbps" }, {}]),
   ["500Mbps", "1Gbps"],
+)
+
+// Node CPU model override & memory spec: trim, enforce limits, reject control chars, collect unique labels.
+assert.equal(normalizeCpuNamePin(" EPYC 7K62 "), "EPYC 7K62")
+assert.equal(normalizeCpuNamePin("   "), "")
+assert.equal(validateCpuNamePin(""), null)
+assert.equal(validateCpuNamePin("核".repeat(MAX_NODE_CPU_NAME_CHARS)), null)
+assert.ok(validateCpuNamePin("核".repeat(MAX_NODE_CPU_NAME_CHARS + 1))?.includes("64"))
+assert.ok(validateCpuNamePin("EPYC\n7K62")?.includes("控制字符"))
+assert.deepEqual(
+  cpuNamePinsOf([{ cpu_name_pin: " EPYC 7K62 " }, { cpu_name_pin: "" }, { cpu_name_pin: "Ryzen 9 7950X" }, { cpu_name_pin: "EPYC 7K62" }, {}]),
+  ["EPYC 7K62", "Ryzen 9 7950X"],
+)
+
+assert.equal(normalizeMemType(" DDR4 "), "DDR4")
+assert.equal(normalizeMemType("   "), "")
+assert.equal(validateMemType(""), null)
+assert.equal(validateMemType("存".repeat(MAX_NODE_MEM_TYPE_CHARS)), null)
+assert.ok(validateMemType("存".repeat(MAX_NODE_MEM_TYPE_CHARS + 1))?.includes("32"))
+assert.ok(validateMemType("DDR4\u0000")?.includes("控制字符"))
+assert.deepEqual(
+  memTypesOf([{ mem_type: " DDR4 " }, { mem_type: "" }, { mem_type: "DDR5" }, { mem_type: "DDR4" }, {}]),
+  ["DDR4", "DDR5"],
 )
 
 // Route detail parser accepts both flat `results` array and nested `v4`/`v6` map shapes.

@@ -1,5 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
-import { ArrowDownAZ, Copy, Download, Gauge, Layers, Pencil, Plus, Route, Server, Tag, Trash2 } from "lucide-react"
+import { ArrowDownAZ, Copy, Cpu, Download, Gauge, Layers, Pencil, Plus, Route, Server, Tag, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 
 import { Badge } from "@/components/ui/badge"
@@ -35,7 +35,7 @@ import { uninstallCommand } from "@/lib/commands"
 import { bytes, FOREVER, money, uptime } from "@/lib/format"
 import { useSettings } from "@/lib/settings"
 import { InstallDialog, RegisterDialog, useRegisterWindow } from "@/pages/Install"
-import { BandwidthDialog, CreateNode, GroupDialog, NodeForm, TagsDialog } from "@/pages/NodeDialogs"
+import { BandwidthDialog, CreateNode, GroupDialog, HardwareDialog, NodeForm, TagsDialog } from "@/pages/NodeDialogs"
 import { NodeRouteDialog } from "@/pages/NodeRouteDialog"
 
 const SOURCES: Record<Source, string> = {
@@ -311,6 +311,7 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
   const [grouping, setGrouping] = useState(false)
   const [tagging, setTagging] = useState(false)
   const [bandwidths, setBandwidths] = useState(false)
+  const [hardware, setHardware] = useState(false)
   const [sorting, setSorting] = useState(false)
   // A row to bring into view once the list shows it: a new node, which lands
   // first while the list may be scrolled far down; or one that joined a group,
@@ -477,6 +478,9 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
         <Button variant="outline" disabled={!nodes.length} onClick={() => setBandwidths(true)}>
           <Gauge /> 带宽
         </Button>
+        <Button variant="outline" disabled={!nodes.length} onClick={() => setHardware(true)}>
+          <Cpu /> 硬件
+        </Button>
         {/* An open window is visible from the list itself, so nobody has to
             remember they left one open. */}
         <Button variant="outline" disabled={!!refusal} onClick={() => { reg.sync(); setRegistering(true) }}>
@@ -590,6 +594,7 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
       {grouping && <GroupDialog nodes={drag.order} onClose={() => setGrouping(false)} onSaved={followGroup} />}
       {tagging && <TagsDialog nodes={drag.order} onClose={() => setTagging(false)} onSaved={refresh} />}
       {bandwidths && <BandwidthDialog nodes={drag.order} onClose={() => setBandwidths(false)} onSaved={refresh} />}
+      {hardware && <HardwareDialog nodes={drag.order} onClose={() => setHardware(false)} onSaved={refresh} />}
       {routeNodeId !== null && (() => {
         const activeRouteNode = nodes.find((n) => n.id === routeNodeId)
         return activeRouteNode ? (

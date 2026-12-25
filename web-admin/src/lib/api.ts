@@ -60,6 +60,8 @@ export const DEFAULT_ROUTE_REGION = "福建"
 export const MAX_NODE_TAGS = 8
 export const MAX_NODE_TAG_CHARS = 16
 export const MAX_NODE_BANDWIDTH_CHARS = 32
+export const MAX_NODE_CPU_NAME_CHARS = 64
+export const MAX_NODE_MEM_TYPE_CHARS = 32
 export const ROUTE_CARRIERS: readonly RouteCarrier[] = ["ct", "cu", "cm"] as const
 export const ROUTE_FAMILIES: readonly RouteFamily[] = ["v4", "v6"] as const
 export const CARRIER_LABELS: Record<RouteCarrier, string> = { ct: "电信", cu: "联通", cm: "移动" }
@@ -102,8 +104,14 @@ export type Node = {
   arch: string
   virt: string
   cpu_name: string
+  /** Panel only. The agent's reported CPU model, which `cpu_name_pin` hides. */
+  cpu_name_auto?: string
+  /** Panel only. Manual CPU model override; empty is automatic. */
+  cpu_name_pin?: string
   cpu_cores: number
   mem_total: number
+  /** Set by hand and public (e.g. "DDR4", "DDR5"); empty is unset. */
+  mem_type?: string
   swap_total: number
   disk_total: number
   agent_version: string
@@ -179,6 +187,8 @@ export type NodePatch = Partial<Pick<
   | "remark"
   | "public_remark"
   | "bandwidth"
+  | "cpu_name_pin"
+  | "mem_type"
   | "traffic_limit"
   | "traffic_base"
   | "traffic_mode"
@@ -193,7 +203,7 @@ export type NodePatch = Partial<Pick<
   | "tags"
 >>
 
-export type NodeBatchPatch = Pick<NodePatch, "group" | "notify" | "tags" | "bandwidth">
+export type NodeBatchPatch = Pick<NodePatch, "group" | "notify" | "tags" | "bandwidth" | "cpu_name_pin" | "mem_type">
 
 export type PingTask = {
   id: number
@@ -252,6 +262,44 @@ export function validateBandwidth(raw: string): string | null {
 /** Every bandwidth label currently in use across nodes, in first-seen order. */
 export function bandwidthsOf(nodes: Pick<Node, "bandwidth">[]): string[] {
   return [...new Set(nodes.map((n) => normalizeBandwidth(n.bandwidth ?? "")).filter(Boolean))]
+}
+
+/** Trim optional CPU model override; empty string restores automatic agent detection. */
+export function normalizeCpuNamePin(raw: string): string {
+  return raw.trim()
+}
+
+/** Contract validation: trimmed CPU model override <= 64 Unicode chars and no control chars. */
+export function validateCpuNamePin(raw: string): string | null {
+  const value = normalizeCpuNamePin(raw)
+  if ([...value].length > MAX_NODE_CPU_NAME_CHARS || /\p{Cc}/u.test(value)) {
+    return `CPU 型号最多 ${MAX_NODE_CPU_NAME_CHARS} 个字符，不能含控制字符`
+  }
+  return null
+}
+
+/** Every manual CPU model override currently in use across nodes, in first-seen order. */
+export function cpuNamePinsOf(nodes: Pick<Node, "cpu_name_pin">[]): string[] {
+  return [...new Set(nodes.map((n) => normalizeCpuNamePin(n.cpu_name_pin ?? "")).filter(Boolean))]
+}
+
+/** Trim optional memory specification label; empty string clears. */
+export function normalizeMemType(raw: string): string {
+  return raw.trim()
+}
+
+/** Contract validation: trimmed memory specification <= 32 Unicode chars and no control chars. */
+export function validateMemType(raw: string): string | null {
+  const value = normalizeMemType(raw)
+  if ([...value].length > MAX_NODE_MEM_TYPE_CHARS || /\p{Cc}/u.test(value)) {
+    return `内存规格最多 ${MAX_NODE_MEM_TYPE_CHARS} 个字符，不能含控制字符`
+  }
+  return null
+}
+
+/** Every memory specification label currently in use across nodes, in first-seen order. */
+export function memTypesOf(nodes: Pick<Node, "mem_type">[]): string[] {
+  return [...new Set(nodes.map((n) => normalizeMemType(n.mem_type ?? "")).filter(Boolean))]
 }
 
 export function isRouteCarrier(v: unknown): v is RouteCarrier {

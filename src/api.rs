@@ -230,6 +230,10 @@ struct NodeView<'a> {
     country_pin: Option<&'a str>,
     cpu_cores: i64,
     cpu_name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpu_name_auto: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpu_name_pin: Option<&'a str>,
     currency: &'a str,
     day_rx: i64,
     day_tx: i64,
@@ -262,6 +266,7 @@ struct NodeView<'a> {
     last_seen: i64,
     last_seen_ago: Option<i64>,
     mem_total: i64,
+    mem_type: &'a str,
     metrics: Option<MetricsView<'a>>,
     month_rx: i64,
     month_start: &'a str,
@@ -411,7 +416,9 @@ fn node_view<'a>(
         country_auto: private(&node.country),
         country_pin: private(&node.country_pin),
         cpu_cores: node.cpu_cores,
-        cpu_name: &node.cpu_name,
+        cpu_name: if node.cpu_name_pin.is_empty() { &node.cpu_name } else { &node.cpu_name_pin },
+        cpu_name_auto: private(&node.cpu_name),
+        cpu_name_pin: private(&node.cpu_name_pin),
         currency: &node.currency,
         // Of the same nature as the month and lifetime figures beside it, which
         // the public page already shows, so these are public as well.
@@ -451,6 +458,7 @@ fn node_view<'a>(
         // ago as offline for eight hours. Null for a node never seen.
         last_seen_ago: (last_seen > 0).then(|| (now.timestamp() - last_seen).max(0)),
         mem_total: live("mem_total", node.mem_total),
+        mem_type: &node.mem_type,
         metrics: current.and_then(|a| a.metrics.as_ref()).map(|report| MetricsView { report, traffic, full }),
         month_rx: traffic.month_rx,
         month_start: &traffic.month_start,
@@ -1091,12 +1099,36 @@ const MAX_PUBLIC_REMARK: usize = 100;
 /// Port bandwidth label shown on the status page (e.g. "500Mbps", "1Gbps").
 const MAX_BANDWIDTH: usize = 32;
 
+/// CPU model override shown on the status page (e.g. "EPYC 7K62").
+const MAX_CPU_NAME_PIN: usize = 64;
+
+/// Memory specification label shown on the status page (e.g. "DDR4", "DDR5").
+const MAX_MEM_TYPE: usize = 32;
+
 /// Trims a bandwidth label, or refuses it. Refused rather than truncated, as a
 /// group name is.
 fn bandwidth_error(bandwidth: &mut String) -> Option<&'static str> {
     *bandwidth = bandwidth.trim().to_owned();
     if bandwidth.chars().count() > MAX_BANDWIDTH || bandwidth.chars().any(char::is_control) {
         return Some("带宽最多 32 个字符，不能含控制字符");
+    }
+    None
+}
+
+/// Trims a CPU model override, or refuses it.
+fn cpu_name_pin_error(cpu_name_pin: &mut String) -> Option<&'static str> {
+    *cpu_name_pin = cpu_name_pin.trim().to_owned();
+    if cpu_name_pin.chars().count() > MAX_CPU_NAME_PIN || cpu_name_pin.chars().any(char::is_control) {
+        return Some("CPU 型号最多 64 个字符，不能含控制字符");
+    }
+    None
+}
+
+/// Trims a memory specification label, or refuses it.
+fn mem_type_error(mem_type: &mut String) -> Option<&'static str> {
+    *mem_type = mem_type.trim().to_owned();
+    if mem_type.chars().count() > MAX_MEM_TYPE || mem_type.chars().any(char::is_control) {
+        return Some("内存规格最多 32 个字符，不能含控制字符");
     }
     None
 }
@@ -1138,6 +1170,12 @@ fn patch_error(node: &mut NodePatch) -> Option<&'static str> {
         }
     }
     if let Some(message) = node.bandwidth.as_mut().and_then(bandwidth_error) {
+        return Some(message);
+    }
+    if let Some(message) = node.cpu_name_pin.as_mut().and_then(cpu_name_pin_error) {
+        return Some(message);
+    }
+    if let Some(message) = node.mem_type.as_mut().and_then(mem_type_error) {
         return Some(message);
     }
     // Refused rather than truncated, as a group name is.
@@ -1271,6 +1309,8 @@ pub async fn create_node(
         .or_else(|| base_error(Some(node.traffic_base)))
         .or_else(|| group_error(&mut node.group))
         .or_else(|| bandwidth_error(&mut node.bandwidth))
+        .or_else(|| cpu_name_pin_error(&mut node.cpu_name_pin))
+        .or_else(|| mem_type_error(&mut node.mem_type))
         .or_else(|| billing_error(Some(&mut node.currency), Some(&mut node.billing_cycle)))
         .or_else(|| reset_error(Some(node.traffic_reset_time), Some(&mut node.billing_timezone)))
     {
@@ -1507,6 +1547,8 @@ pub struct BatchPatch {
     notify: Option<bool>,
     tags: Option<Vec<String>>,
     bandwidth: Option<String>,
+    cpu_name_pin: Option<String>,
+    mem_type: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1523,7 +1565,7 @@ pub async fn update_nodes(
     body: Result<Json<NodeBatch>, JsonRejection>,
 ) -> Response {
     let Ok(Json(NodeBatch { mut ids, patch })) = body else {
-        return bad("批量修改只支持分组、通知、标签和带宽");
+        return bad("批量修改只支持分组、通知、标签、带宽和硬件规格");
     };
     ids.sort_unstable();
     ids.dedup();
@@ -1535,6 +1577,8 @@ pub async fn update_nodes(
         notify: patch.notify,
         tags: patch.tags,
         bandwidth: patch.bandwidth,
+        cpu_name_pin: patch.cpu_name_pin,
+        mem_type: patch.mem_type,
         ..Default::default()
     };
     if let Some(message) = patch_error(&mut patch) {
@@ -4716,6 +4760,91 @@ mod tests {
         assert_eq!((bw(a), bw(b)), (String::new(), String::new()));
     }
 
+    #[tokio::test]
+    async fn hardware_specs_validate_override_cpu_name_batch_and_reach_node_views() {
+        let app = std::sync::Arc::new(app());
+        let (a, b) = (node(&app, "a", true), node(&app, "b", true));
+        app.db
+            .save_facts(
+                a,
+                &json!({"cpu_name": "QEMU Virtual CPU version 2.5+", "cpu_cores": 2}),
+                "198.51.100.10",
+                "",
+            )
+            .unwrap();
+        app.db
+            .save_facts(
+                b,
+                &json!({"cpu_name": "AMD EPYC 7K62 48-Core Processor", "cpu_cores": 1}),
+                "198.51.100.11",
+                "",
+            )
+            .unwrap();
+
+        let put = |id: i64, body: Value| {
+            let patch: NodePatch = serde_json::from_value(body).unwrap();
+            update_node(Admin, State(app.clone()), Path(id), Ok(Json(patch)))
+        };
+        let batch = |ids: Vec<i64>, body: Value| {
+            let patch: BatchPatch = serde_json::from_value(body).unwrap();
+            update_nodes(Admin, State(app.clone()), Ok(Json(NodeBatch { ids, patch })))
+        };
+
+        // Single-node override replaces public `cpu_name` while keeping `cpu_name_auto` in admin view.
+        assert_eq!(
+            put(a, json!({"cpu_name_pin": " EPYC 7K62 ", "mem_type": " DDR4 "})).await.status(),
+            StatusCode::OK
+        );
+        let public_nodes = visible_nodes(&app, false).unwrap();
+        let pub_a = public_nodes.iter().find(|n| n["id"] == a).unwrap();
+        let pub_b = public_nodes.iter().find(|n| n["id"] == b).unwrap();
+        assert_eq!(pub_a["cpu_name"], "EPYC 7K62");
+        assert_eq!(pub_a["mem_type"], "DDR4");
+        assert!(pub_a.get("cpu_name_auto").is_none() && pub_a.get("cpu_name_pin").is_none());
+        assert_eq!(pub_b["cpu_name"], "AMD EPYC 7K62 48-Core Processor");
+        assert_eq!(pub_b["mem_type"], "");
+
+        let admin_nodes = visible_nodes(&app, true).unwrap();
+        let adm_a = admin_nodes.iter().find(|n| n["id"] == a).unwrap();
+        assert_eq!(adm_a["cpu_name"], "EPYC 7K62");
+        assert_eq!(adm_a["cpu_name_auto"], "QEMU Virtual CPU version 2.5+");
+        assert_eq!(adm_a["cpu_name_pin"], "EPYC 7K62");
+        assert_eq!(adm_a["mem_type"], "DDR4");
+
+        // Subsequent agent hello updates `cpu_name_auto` without overwriting `cpu_name_pin`.
+        app.db
+            .save_facts(a, &json!({"cpu_name": "Common KVM processor", "cpu_cores": 2}), "198.51.100.10", "")
+            .unwrap();
+        let adm_a = visible_nodes(&app, true).unwrap().into_iter().find(|n| n["id"] == a).unwrap();
+        assert_eq!(adm_a["cpu_name"], "EPYC 7K62");
+        assert_eq!(adm_a["cpu_name_auto"], "Common KVM processor");
+
+        // Clearing `cpu_name_pin` falls back to the agent's reported `cpu_name`.
+        assert_eq!(put(a, json!({"cpu_name_pin": "   "})).await.status(), StatusCode::OK);
+        let pub_a = visible_nodes(&app, false).unwrap().into_iter().find(|n| n["id"] == a).unwrap();
+        assert_eq!(pub_a["cpu_name"], "Common KVM processor");
+        assert_eq!(pub_a["mem_type"], "DDR4");
+
+        // Batch update can set `mem_type` alone without touching `cpu_name_pin`, or both together.
+        assert_eq!(put(a, json!({"cpu_name_pin": "Ryzen 9 7950X"})).await.status(), StatusCode::OK);
+        assert_eq!(batch(vec![a, b], json!({"mem_type": " DDR5 "})).await.status(), StatusCode::OK);
+        assert_eq!(app.db.node(a).unwrap().unwrap().cpu_name_pin, "Ryzen 9 7950X");
+        assert_eq!(app.db.node(a).unwrap().unwrap().mem_type, "DDR5");
+        assert_eq!(app.db.node(b).unwrap().unwrap().cpu_name_pin, "");
+        assert_eq!(app.db.node(b).unwrap().unwrap().mem_type, "DDR5");
+
+        // Length & control character validation on single & batch writes.
+        for bad in [
+            json!({"cpu_name_pin": "核".repeat(MAX_CPU_NAME_PIN + 1)}),
+            json!({"cpu_name_pin": "EPYC\n7K62"}),
+            json!({"mem_type": "存".repeat(MAX_MEM_TYPE + 1)}),
+            json!({"mem_type": "DDR4\u{0000}"}),
+        ] {
+            assert_eq!(put(a, bad.clone()).await.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(batch(vec![a, b], bad).await.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
     /// What the panel saves is what an anonymous visitor reads, under the same
     /// condition as the node list. Each theme keeps its own settings, and only
     /// an installed theme takes a write.
@@ -4910,6 +5039,10 @@ mod tests {
             json!({"name": "x", "traffic_base": 0}),
             json!({"name": "x", "bandwidth": "带".repeat(MAX_BANDWIDTH + 1)}),
             json!({"name": "x", "bandwidth": "500\nMbps"}),
+            json!({"name": "x", "cpu_name_pin": "核".repeat(MAX_CPU_NAME_PIN + 1)}),
+            json!({"name": "x", "cpu_name_pin": "EPYC\n7K62"}),
+            json!({"name": "x", "mem_type": "存".repeat(MAX_MEM_TYPE + 1)}),
+            json!({"name": "x", "mem_type": "DDR4\n"}),
             json!({"name": "名".repeat(MAX_NAME + 1)}),
         ] {
             let created = create_node(
@@ -5112,6 +5245,7 @@ mod tests {
             "last_seen",
             "last_seen_ago",
             "mem_total",
+            "mem_type",
             "metrics",
             "month_rx",
             "month_start",
@@ -5140,6 +5274,8 @@ mod tests {
             "billing_timezone",
             "country_auto",
             "country_pin",
+            "cpu_name_auto",
+            "cpu_name_pin",
             "hostname",
             "interval",
             "ip",

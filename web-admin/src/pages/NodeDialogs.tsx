@@ -16,15 +16,23 @@ import {
   api,
   bandwidthsOf,
   changes,
+  cpuNamePinsOf,
   gbOf,
   MAX_NODE_BANDWIDTH_CHARS,
+  MAX_NODE_CPU_NAME_CHARS,
+  MAX_NODE_MEM_TYPE_CHARS,
   MAX_NODE_TAG_CHARS,
   MAX_NODE_TAGS,
+  memTypesOf,
   normalizeBandwidth,
+  normalizeCpuNamePin,
+  normalizeMemType,
   normalizeTags,
   tagsOf,
   trafficCorrection,
   validateBandwidth,
+  validateCpuNamePin,
+  validateMemType,
   validateTags,
   type Node,
   type NodeBatchPatch,
@@ -425,6 +433,173 @@ export function BandwidthDialog({
   )
 }
 
+const COMMON_MEM_TYPES = ["DDR4", "DDR5", "LPDDR5", "DDR3", "DDR4 ECC", "DDR5 ECC"] as const
+
+export function HardwareDialog({
+  nodes,
+  onClose,
+  onSaved,
+}: {
+  nodes: Node[]
+  onClose: () => void
+  onSaved: () => void
+}) {
+  const [memValue, setMemValue] = useState("")
+  const [clearMem, setClearMem] = useState(false)
+  const [cpuValue, setCpuValue] = useState("")
+  const [clearCpu, setClearCpu] = useState(false)
+  const [chosen, setChosen] = useState<Set<number>>(new Set())
+  const [saving, setSaving] = useState(false)
+
+  const memType = normalizeMemType(memValue)
+  const cpuPin = normalizeCpuNamePin(cpuValue)
+  const hasMemChange = clearMem || memType.length > 0
+  const hasCpuChange = clearCpu || cpuPin.length > 0
+  const ids = nodes.filter((n) => chosen.has(n.id)).map((n) => n.id)
+  const memSuggestions = [...new Set([...COMMON_MEM_TYPES, ...memTypesOf(nodes)])]
+  const cpuSuggestions = cpuNamePinsOf(nodes)
+
+  const pick = (list: Node[], on: boolean) =>
+    setChosen((old) => {
+      const next = new Set(old)
+      for (const n of list) {
+        if (on) next.add(n.id)
+        else next.delete(n.id)
+      }
+      return next
+    })
+
+  async function save() {
+    if (!hasMemChange && !hasCpuChange) {
+      return toast.error("请填写要设置的硬件信息，或勾选清空")
+    }
+    if (!clearMem && memType) {
+      const err = validateMemType(memValue)
+      if (err) return toast.error(err)
+    }
+    if (!clearCpu && cpuPin) {
+      const err = validateCpuNamePin(cpuValue)
+      if (err) return toast.error(err)
+    }
+    setSaving(true)
+    try {
+      const patch: NodeBatchPatch = {}
+      if (hasMemChange) patch.mem_type = clearMem ? "" : memType
+      if (hasCpuChange) patch.cpu_name_pin = clearCpu ? "" : cpuPin
+      await api("/nodes/batch", {
+        method: "PUT",
+        body: JSON.stringify({ ids, patch }),
+      })
+      toast.success(`已更新 ${ids.length} 台节点的硬件规格`)
+      onClose()
+      onSaved()
+    } catch (e) {
+      toast.error((e as Error).message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent onOpenAutoFocus={(e) => e.preventDefault()} className="sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>批量设置硬件信息</DialogTitle>
+          <DialogDescription className="leading-relaxed">
+            勾选节点，批量设置内存规格或覆盖 CPU 型号；留空且未点清空的项会保持原值不变。
+          </DialogDescription>
+        </DialogHeader>
+        <form noValidate className="contents" onSubmit={(e) => { e.preventDefault(); void save() }}>
+          <div className="space-y-4">
+            <Field label="内存规格" hint={`公开页可见，最多 ${MAX_NODE_MEM_TYPE_CHARS} 个字符；留空为不修改`}>
+              <div className="space-y-2">
+                <div className="flex items-center gap-2">
+                  <Input
+                    maxLength={MAX_NODE_MEM_TYPE_CHARS}
+                    disabled={clearMem}
+                    value={clearMem ? "" : memValue}
+                    onChange={(e) => setMemValue(e.target.value)}
+                    placeholder={clearMem ? "将清空所选节点的内存规格" : "不修改（如 DDR4、DDR5）"}
+                  />
+                  <Button
+                    type="button"
+                    variant={clearMem ? "default" : "outline"}
+                    size="sm"
+                    className="shrink-0"
+                    onClick={() => setClearMem((v) => !v)}
+                  >
+                    {clearMem ? "已选清空" : "清空"}
+                  </Button>
+                </div>
+                {!clearMem && memSuggestions.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                    <span>常用：</span>
+                    {memSuggestions.slice(0, 10).map((item) => (
+                      <button
+                        key={item}
+                        type="button"
+                        onClick={() => setMemValue(item)}
+                        className="rounded-md border bg-muted/40 px-2 py-0.5 text-xs text-foreground/80 transition-colors hover:bg-muted hover:text-foreground"
+                      >
+                        {item}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </Field>
+            <Field label="CPU 型号覆盖" hint={`公开页可见，最多 ${MAX_NODE_CPU_NAME_CHARS} 个字符；留空为不修改`}>
+              <div className="space-y-2">
+                <div className="flex items-center gap-2">
+                  <Input
+                    maxLength={MAX_NODE_CPU_NAME_CHARS}
+                    disabled={clearCpu}
+                    value={clearCpu ? "" : cpuValue}
+                    onChange={(e) => setCpuValue(e.target.value)}
+                    placeholder={clearCpu ? "将恢复为探针自动采集型号" : "不修改（如 EPYC 7K62、Ryzen 9 7950X）"}
+                  />
+                  <Button
+                    type="button"
+                    variant={clearCpu ? "default" : "outline"}
+                    size="sm"
+                    className="shrink-0"
+                    onClick={() => setClearCpu((v) => !v)}
+                  >
+                    {clearCpu ? "恢复自动" : "自动识别"}
+                  </Button>
+                </div>
+                {!clearCpu && cpuSuggestions.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                    <span>已用：</span>
+                    {cpuSuggestions.slice(0, 8).map((item) => (
+                      <button
+                        key={item}
+                        type="button"
+                        onClick={() => setCpuValue(item)}
+                        className="rounded-md border bg-muted/40 px-2 py-0.5 text-xs text-foreground/80 transition-colors hover:bg-muted hover:text-foreground"
+                      >
+                        {item}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </Field>
+            <NodePicker nodes={nodes} chosen={chosen} onPick={pick} />
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={onClose}>取消</Button>
+            <Button type="submit" disabled={saving || !ids.length || (!hasMemChange && !hasCpuChange)} className="max-w-full gap-0">
+              <span className="truncate">保存硬件设置</span>
+              {ids.length > 0 && <span className="tnum shrink-0">（{ids.length} 台）</span>}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 export function CreateNode({ onClose, onSaved }: {
   onClose: () => void
   onSaved: (id: number) => void
@@ -581,6 +756,14 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
     const nextBandwidth = normalizeBandwidth(form.bandwidth ?? "")
     const bandwidthErr = validateBandwidth(nextBandwidth)
     if (bandwidthErr) return refuse("basic", bandwidthErr)
+    const initialCpuNamePin = normalizeCpuNamePin(node.cpu_name_pin ?? "")
+    const nextCpuNamePin = normalizeCpuNamePin(form.cpu_name_pin ?? "")
+    const cpuNameErr = validateCpuNamePin(nextCpuNamePin)
+    if (cpuNameErr) return refuse("basic", cpuNameErr)
+    const initialMemType = normalizeMemType(node.mem_type ?? "")
+    const nextMemType = normalizeMemType(form.mem_type ?? "")
+    const memTypeErr = validateMemType(nextMemType)
+    if (memTypeErr) return refuse("basic", memTypeErr)
     const cleanedTags = tagsWithDraft(tags, draft)
     if (draft.trim() && !cleanedTags.length) return refuse("basic", "请输入有效标签")
     const tagsErr = validateTags(cleanedTags)
@@ -613,6 +796,12 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
     })
     if (nextBandwidth !== initialBandwidth) {
       patch.bandwidth = nextBandwidth
+    }
+    if (nextCpuNamePin !== initialCpuNamePin) {
+      patch.cpu_name_pin = nextCpuNamePin
+    }
+    if (nextMemType !== initialMemType) {
+      patch.mem_type = nextMemType
     }
     if (JSON.stringify(cleanedTags) !== JSON.stringify(initialTags)) {
       patch.tags = cleanedTags
@@ -696,12 +885,30 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
                     <Input value={form.remark ?? ""} onChange={(e) => set("remark", e.target.value)} placeholder="仅管理员可见" />
                   </Field>
                 </div>
-                <Field label="带宽" hint="公开页可见，留空不显示">
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <Field label="带宽" hint="公开页可见，留空不显示">
+                    <Input
+                      maxLength={MAX_NODE_BANDWIDTH_CHARS}
+                      value={form.bandwidth ?? ""}
+                      onChange={(e) => set("bandwidth", e.target.value)}
+                      placeholder="如 500Mbps、1Gbps"
+                    />
+                  </Field>
+                  <Field label="内存规格" hint="公开页可见，留空仅显示容量">
+                    <Input
+                      maxLength={MAX_NODE_MEM_TYPE_CHARS}
+                      value={form.mem_type ?? ""}
+                      onChange={(e) => set("mem_type", e.target.value)}
+                      placeholder="如 DDR4、DDR5、LPDDR5"
+                    />
+                  </Field>
+                </div>
+                <Field label="CPU 型号" hint="留空使用探针自动采集型号，手填后覆盖展示">
                   <Input
-                    maxLength={MAX_NODE_BANDWIDTH_CHARS}
-                    value={form.bandwidth ?? ""}
-                    onChange={(e) => set("bandwidth", e.target.value)}
-                    placeholder="如 500Mbps、1Gbps"
+                    maxLength={MAX_NODE_CPU_NAME_CHARS}
+                    value={form.cpu_name_pin ?? ""}
+                    onChange={(e) => set("cpu_name_pin", e.target.value)}
+                    placeholder={`自动：${node.cpu_name_auto || node.cpu_name || "无"}`}
                   />
                 </Field>
                 <Field

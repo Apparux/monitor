@@ -5042,7 +5042,7 @@ mod tests {
             json!({"name": "x", "cpu_name_pin": "核".repeat(MAX_CPU_NAME_PIN + 1)}),
             json!({"name": "x", "cpu_name_pin": "EPYC\n7K62"}),
             json!({"name": "x", "mem_type": "存".repeat(MAX_MEM_TYPE + 1)}),
-            json!({"name": "x", "mem_type": "DDR4\n"}),
+            json!({"name": "x", "mem_type": "DDR4\nECC"}),
             json!({"name": "名".repeat(MAX_NAME + 1)}),
         ] {
             let created = create_node(
